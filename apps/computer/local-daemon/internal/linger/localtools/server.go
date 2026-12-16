@@ -16,6 +16,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
 
@@ -152,9 +153,8 @@ func (s *toolServer) handle(w http.ResponseWriter, r *http.Request) {
 		if len(params.Arguments) == 0 {
 			params.Arguments = json.RawMessage(`{}`)
 		}
-		var argumentObject map[string]json.RawMessage
-		if json.Unmarshal(params.Arguments, &argumentObject) != nil || argumentObject == nil {
-			err = errors.New("Local tool arguments must be an object")
+		if _, parseErr := permission.StrictJSONObject(params.Arguments); parseErr != nil {
+			err = errors.New("Local tool arguments must be an object with unique keys")
 			break
 		}
 		known := false

@@ -1,13 +1,17 @@
 package permission
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // readOnlyLocalTools are the Daemon's own browser and desktop tools whose
@@ -111,12 +115,174 @@ func ReadOnlyLocalTool(tool, input string) bool {
 	if tool == "mcp__browser__browser_tabs" {
 		// Listing tabs and switching to an open one change nothing; opening
 		// and closing tabs are judged.
-		var arguments struct {
-			Action string `json:"action"`
-		}
-		return json.Unmarshal([]byte(input), &arguments) == nil && (arguments.Action == "list" || arguments.Action == "select")
+		return readOnlyBrowserTabsInput(input)
 	}
 	return false
+}
+
+// ErrStrictJSONObject reports that a JSON argument payload is not a single
+// object with unique case-folded keys at every nesting level.
+var ErrStrictJSONObject = errors.New("JSON object has invalid syntax or colliding keys")
+
+const maxStrictJSONDepth = 64
+
+// StrictJSONObject decodes a single JSON object up to io.EOF into its exact
+// top-level keys, rejecting non-objects, trailing tokens, excessive nesting,
+// and duplicate or case-colliding keys (under Unicode simple case folding,
+// matching encoding/json struct lookup) in the root object and any nested
+// objects or arrays. This prevents Go policy and evidence checks from
+// disagreeing with case-sensitive downstream JSON parsers.
+func StrictJSONObject(raw []byte) (map[string]json.RawMessage, error) {
+	return decodeStrictJSONObject(raw, 0)
+}
+
+func decodeStrictJSONObject(raw []byte, depth int) (map[string]json.RawMessage, error) {
+	if depth > maxStrictJSONDepth {
+		return nil, ErrStrictJSONObject
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	token, err := dec.Token()
+	if err != nil || token != json.Delim('{') {
+		return nil, ErrStrictJSONObject
+	}
+	fields := make(map[string]json.RawMessage)
+	seenFolded := make(map[string]struct{})
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return nil, ErrStrictJSONObject
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return nil, ErrStrictJSONObject
+		}
+		folded := foldJSONKey(key)
+		if _, exists := seenFolded[folded]; exists {
+			return nil, ErrStrictJSONObject
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, ErrStrictJSONObject
+		}
+		if err := validateStrictJSONValue(value, depth+1); err != nil {
+			return nil, err
+		}
+		seenFolded[folded] = struct{}{}
+		fields[key] = value
+	}
+	endToken, err := dec.Token()
+	if err != nil || endToken != json.Delim('}') {
+		return nil, ErrStrictJSONObject
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, ErrStrictJSONObject
+	}
+	return fields, nil
+}
+
+func validateStrictJSONValue(raw []byte, depth int) error {
+	if depth > maxStrictJSONDepth {
+		return ErrStrictJSONObject
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ErrStrictJSONObject
+	}
+	switch trimmed[0] {
+	case '{':
+		_, err := decodeStrictJSONObject(trimmed, depth)
+		return err
+	case '[':
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		token, err := dec.Token()
+		if err != nil || token != json.Delim('[') {
+			return ErrStrictJSONObject
+		}
+		for dec.More() {
+			var elem json.RawMessage
+			if err := dec.Decode(&elem); err != nil {
+				return ErrStrictJSONObject
+			}
+			if err := validateStrictJSONValue(elem, depth+1); err != nil {
+				return err
+			}
+		}
+		endToken, err := dec.Token()
+		if err != nil || endToken != json.Delim(']') {
+			return ErrStrictJSONObject
+		}
+		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+			return ErrStrictJSONObject
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+// StrictJSONField looks up exact key in a strict JSON object map, reporting
+// whether it is present and returning ErrStrictJSONObject if any key in fields
+// matches key under Unicode simple case folding with a noncanonical spelling
+// (such as "URL" when looking up "url").
+func StrictJSONField(fields map[string]json.RawMessage, key string) (json.RawMessage, bool, error) {
+	if raw, ok := fields[key]; ok {
+		return raw, true, nil
+	}
+	want := foldJSONKey(key)
+	for existing := range fields {
+		if foldJSONKey(existing) == want {
+			return nil, false, ErrStrictJSONObject
+		}
+	}
+	return nil, false, nil
+}
+
+// StrictJSONString decodes a JSON string token, rejecting missing, null, and
+// non-string values.
+func StrictJSONString(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return "", false
+	}
+	var value string
+	if json.Unmarshal(trimmed, &value) != nil {
+		return "", false
+	}
+	return value, true
+}
+
+// foldJSONKey maps each rune to the minimum rune in its unicode.SimpleFold
+// cycle so foldJSONKey(a) == foldJSONKey(b) matches strings.EqualFold(a, b)
+// in linear time.
+func foldJSONKey(key string) string {
+	var b strings.Builder
+	b.Grow(len(key))
+	for _, r := range key {
+		if r < utf8.RuneSelf {
+			if r >= 'a' && r <= 'z' {
+				r -= 'a' - 'A'
+			}
+			b.WriteRune(r)
+			continue
+		}
+		minR := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			if next < minR {
+				minR = next
+			}
+		}
+		b.WriteRune(minR)
+	}
+	return b.String()
+}
+
+func readOnlyBrowserTabsInput(input string) bool {
+	fields, err := StrictJSONObject([]byte(input))
+	if err != nil {
+		return false
+	}
+	action, ok := StrictJSONString(fields["action"])
+	return ok && (action == "list" || action == "select")
 }
 
 // LocalWriteTool reports whether the call is a browser or desktop action

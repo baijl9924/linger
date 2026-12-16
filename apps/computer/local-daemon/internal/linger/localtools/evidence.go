@@ -69,43 +69,64 @@ func (op *operation) guard(collect func(context.Context, string, json.RawMessage
 // browserAllowed reports whether a browser call follows the page the Agent
 // is on: browser_navigate to a link of that page or its site.
 func (op *operation) browserAllowed(name string, input json.RawMessage) bool {
-	var args struct {
-		URL string `json:"url"`
+	if name != "browser_navigate" {
+		return false
 	}
-	return name == "browser_navigate" && json.Unmarshal(input, &args) == nil && op.pages.followsPage(args.URL)
+	fields, err := permission.StrictJSONObject(input)
+	if err != nil {
+		return false
+	}
+	target, ok := permission.StrictJSONString(fields["url"])
+	return ok && op.pages.followsPage(target)
 }
 
 // browserEvidence names the page and target element of a browser action from
 // the snapshots the Agent planned on, and captures the page. It reads no new
 // snapshot: element references stay as the Agent saw them.
 func (op *operation) browserEvidence(ctx context.Context, name string, input json.RawMessage) *permission.Evidence {
-	var args struct {
-		Target      string `json:"target"`
-		StartTarget string `json:"startTarget"`
-		Fields      []struct {
-			Target string `json:"target"`
-		} `json:"fields"`
-	}
-	_ = json.Unmarshal(input, &args)
 	page, title := op.pages.current()
 	if page == "" {
 		return nil
 	}
 	browser := &permission.Browser{URL: page, Title: title}
-	target := args.Target
-	if target == "" {
-		target = args.StartTarget
-	}
-	if role, label, ok := op.pages.element(target); ok {
-		browser.TargetRole, browser.TargetName = role, label
-	}
-	var fields []string
-	for _, field := range args.Fields {
-		if role, label, ok := op.pages.element(field.Target); ok {
-			fields = append(fields, field.Target+": "+role+" "+strconv.Quote(label))
+	if obj, err := permission.StrictJSONObject(input); err == nil {
+		target := ""
+		rawTarget, hasTarget, targetFieldErr := permission.StrictJSONField(obj, "target")
+		if targetFieldErr == nil && hasTarget {
+			target, _ = permission.StrictJSONString(rawTarget)
+		} else if targetFieldErr == nil && !hasTarget {
+			if rawStart, present, fieldErr := permission.StrictJSONField(obj, "startTarget"); fieldErr == nil && present {
+				target, _ = permission.StrictJSONString(rawStart)
+			}
+		}
+		if role, label, ok := op.pages.element(target); ok {
+			browser.TargetRole, browser.TargetName = role, label
+		}
+		if rawFields, present, fieldErr := permission.StrictJSONField(obj, "fields"); fieldErr == nil && present {
+			var rawItems []json.RawMessage
+			if json.Unmarshal(rawFields, &rawItems) == nil {
+				var fields []string
+				for _, item := range rawItems {
+					itemObj, itemErr := permission.StrictJSONObject(item)
+					if itemErr != nil {
+						continue
+					}
+					rawItemTarget, itemPresent, itemFieldErr := permission.StrictJSONField(itemObj, "target")
+					if itemFieldErr != nil || !itemPresent {
+						continue
+					}
+					itemTarget, ok := permission.StrictJSONString(rawItemTarget)
+					if !ok {
+						continue
+					}
+					if role, label, ok := op.pages.element(itemTarget); ok {
+						fields = append(fields, itemTarget+": "+role+" "+strconv.Quote(label))
+					}
+				}
+				browser.FormFields = strings.Join(fields, "\n")
+			}
 		}
 	}
-	browser.FormFields = strings.Join(fields, "\n")
 	return &permission.Evidence{Browser: browser, Screenshot: op.browserScreenshot(ctx)}
 }
 

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 	"golang.org/x/net/publicsuffix"
@@ -599,15 +600,25 @@ func (op *operation) refuseOtherBrowserOnChromeSite(urls []string) error {
 // the browser tools drive Chrome through its debugging protocol, which such
 // sites detect. Every other site stays open to the browser tools.
 func (op *operation) refuseBrowserOnChromeSite(name string, args json.RawMessage) error {
-	var params struct {
-		URL string `json:"url"`
-	}
 	if name != "browser_navigate" && name != "browser_tabs" {
 		return nil
 	}
-	// Arguments that do not decode name no URL, so there is no site to refuse.
-	_ = json.Unmarshal(args, &params)
-	site := siteOf(params.URL)
+	fields, err := permission.StrictJSONObject(args)
+	if err != nil {
+		return codedErrorf("COMPUTER_BROWSER_REFUSED", "invalid %s arguments: %w", name, errNotSent)
+	}
+	rawURL, present, fieldErr := permission.StrictJSONField(fields, "url")
+	if fieldErr != nil {
+		return codedErrorf("COMPUTER_BROWSER_REFUSED", "invalid %s arguments: %w", name, errNotSent)
+	}
+	if !present {
+		return nil
+	}
+	target, ok := permission.StrictJSONString(rawURL)
+	if !ok {
+		return codedErrorf("COMPUTER_BROWSER_REFUSED", "invalid %s arguments: %w", name, errNotSent)
+	}
+	site := siteOf(target)
 	if site == "" {
 		return nil
 	}

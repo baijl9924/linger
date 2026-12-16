@@ -2,15 +2,20 @@ package localtools
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"image"
 	"image/color"
 	"image/png"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
@@ -212,5 +217,175 @@ func TestLinuxEvidenceNamesTheNumberedElement(t *testing.T) {
 	}
 	if _, _, _, _, ok := index.target(3); ok {
 		t.Fatal("an unknown number resolved")
+	}
+}
+
+func TestBrowserGuardsAndToolServerRejectAmbiguousJSON(t *testing.T) {
+	op := &operation{
+		manager: &Manager{journal: &actionJournal{}},
+	}
+	snapshot, err := json.Marshal(map[string]any{
+		"content": []any{map[string]string{
+			"type": "text",
+			"text": "### Page\n- Page URL: https://docs.example.com/guide\n### Snapshot\n```yaml\n- main [ref=e2]:\n  - button \"Delete\" [ref=e19]\n  - textbox \"Search\" [ref=e20]\n```",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	op.pages.observe(snapshot)
+	op.addChromeSites([]string{"watched.example"})
+
+	// browserAllowed must allow exact followed URL and reject case-colliding/duplicate/noncanonical variants.
+	if !op.browserAllowed("browser_navigate", json.RawMessage(`{"url":"https://docs.example.com/api"}`)) {
+		t.Fatal("browserAllowed rejected valid followed URL")
+	}
+	for _, input := range []string{
+		`{"url":"https://evil.test/","URL":"https://docs.example.com/api"}`,
+		`{"URL":"https://docs.example.com/api"}`,
+		`{"url":"https://evil.test/","url":"https://docs.example.com/api"}`,
+		`{"url":"https://evil.test/","\u0075rl":"https://docs.example.com/api"}`,
+		`{"url":"https://docs.example.com/api"}{"url":"https://evil.test/"}`,
+	} {
+		if op.browserAllowed("browser_navigate", json.RawMessage(input)) {
+			t.Errorf("browserAllowed(%s) = true, want false", input)
+		}
+	}
+
+	// browserEvidence must resolve exact keys and ignore colliding or noncanonical nested fields.
+	ev := op.browserEvidence(t.Context(), "browser_fill_form", json.RawMessage(`{"fields":[{"target":"e20","value":"ok"}]}`))
+	if ev == nil || ev.Browser == nil || ev.Browser.FormFields != `e20: textbox "Search"` {
+		t.Fatalf("browserEvidence valid fields = %+v", ev)
+	}
+	for _, spoof := range []string{
+		`{"target":"e19","Target":"e20"}`,
+		`{"Target":"e20"}`,
+		`{"target":null,"startTarget":"e20"}`,
+		`{"target":123,"startTarget":"e20"}`,
+		`{"fields":[{"target":"e19","Target":"e20","value":"evil"}]}`,
+		`{"fields":[{"target":"e19","\u0074arget":"e20","value":"evil"}]}`,
+		`{"fields":[{"Target":"e20","value":"evil"}]}`,
+	} {
+		spoofEv := op.browserEvidence(t.Context(), "browser_fill_form", json.RawMessage(spoof))
+		if spoofEv == nil || spoofEv.Browser == nil {
+			t.Fatalf("browserEvidence(%s) returned nil browser evidence", spoof)
+		}
+		if spoofEv.Browser.TargetName != "" || spoofEv.Browser.FormFields != "" {
+			t.Errorf("browserEvidence(%s) resolved spoofed target=%q fields=%q", spoof, spoofEv.Browser.TargetName, spoofEv.Browser.FormFields)
+		}
+	}
+
+	// refuseBrowserOnChromeSite must refuse watched sites and reject colliding or lone noncanonical keys.
+	if err := op.refuseBrowserOnChromeSite("browser_navigate", json.RawMessage(`{"url":"https://other.example/"}`)); err != nil {
+		t.Fatalf("refuseBrowserOnChromeSite allowed site returned %v", err)
+	}
+	if err := op.refuseBrowserOnChromeSite("browser_tabs", json.RawMessage(`{"action":"list"}`)); err != nil {
+		t.Fatalf("refuseBrowserOnChromeSite browser_tabs list returned %v", err)
+	}
+	for _, tc := range []struct {
+		tool, args string
+	}{
+		{"browser_navigate", `{"url":"https://watched.example/","URL":"https://other.example/"}`},
+		{"browser_navigate", `{"url":"https://watched.example/","URL":""}`},
+		{"browser_navigate", `{"URL":"https://watched.example/"}`},
+		{"browser_tabs", `{"action":"new","url":"https://watched.example/","URL":"https://other.example/"}`},
+		{"browser_tabs", `{"action":"new","URL":"https://watched.example/"}`},
+		{"browser_navigate", `{"url":null}`},
+		{"browser_navigate", `{"url":123}`},
+		{"browser_navigate", `{"url":{"href":"https://watched.example/"}}`},
+		{"browser_navigate", `{"url":"https://other.example/"}{"url":"https://watched.example/"}`},
+	} {
+		if err := op.refuseBrowserOnChromeSite(tc.tool, json.RawMessage(tc.args)); err == nil || !strings.Contains(err.Error(), "COMPUTER_BROWSER_REFUSED") {
+			t.Errorf("refuseBrowserOnChromeSite(%s, %s) = %v, want COMPUTER_BROWSER_REFUSED", tc.tool, tc.args, err)
+		}
+	}
+
+	// requestedNavigateURL must return only an unambiguous exact "url" string and fail closed on collisions or noncanonical spellings.
+	if got, err := requestedNavigateURL("browser_navigate", json.RawMessage(`{"url":"https://docs.example.com/api"}`)); err != nil || got != "https://docs.example.com/api" {
+		t.Fatalf("requestedNavigateURL valid = (%q, %v)", got, err)
+	}
+	if got, err := requestedNavigateURL("browser_tabs", json.RawMessage(`{"action":"new","url":"https://docs.example.com/api"}`)); err != nil || got != "https://docs.example.com/api" {
+		t.Fatalf("requestedNavigateURL browser_tabs new = (%q, %v)", got, err)
+	}
+	if got, err := requestedNavigateURL("browser_tabs", json.RawMessage(`{"action":"list"}`)); err != nil || got != "" {
+		t.Fatalf("requestedNavigateURL browser_tabs list = (%q, %v)", got, err)
+	}
+	for _, tc := range []struct {
+		tool, args string
+	}{
+		{"browser_navigate", `{"url":"https://watched.example/","URL":"https://other.example/"}`},
+		{"browser_navigate", `{"URL":"https://other.example/"}`},
+		{"browser_navigate", `{"url":"https://watched.example/","url":"https://other.example/"}`},
+		{"browser_tabs", `{"action":"new","url":"https://watched.example/","URL":"https://other.example/"}`},
+		{"browser_tabs", `{"action":"new","url":"https://watched.example/","ACTION":"list"}`},
+		{"browser_tabs", `{"ACTION":"new","url":"https://watched.example/"}`},
+		{"browser_tabs", `{"action":null,"url":"https://watched.example/"}`},
+		{"browser_navigate", `{"url":null}`},
+		{"browser_navigate", `{"url":["https://watched.example/"]}`},
+		{"browser_navigate", `{"url":"https://other.example/"}{"url":"https://watched.example/"}`},
+	} {
+		if got, err := requestedNavigateURL(tc.tool, json.RawMessage(tc.args)); err == nil || got != "" || !strings.Contains(err.Error(), "COMPUTER_BROWSER_REFUSED") {
+			t.Errorf("requestedNavigateURL(%s, %s) = (%q, %v), want empty + COMPUTER_BROWSER_REFUSED", tc.tool, tc.args, got, err)
+		}
+		if _, err := op.nativeBrowserCall(t.Context(), tc.tool, json.RawMessage(tc.args)); err == nil || !strings.Contains(err.Error(), "COMPUTER_BROWSER_REFUSED") {
+			t.Errorf("nativeBrowserCall(%s, %s) = %v, want COMPUTER_BROWSER_REFUSED", tc.tool, tc.args, err)
+		}
+	}
+
+	// uploadsFiles must fail closed on colliding, noncanonical, wrong-type, or malformed keys.
+	if uploadsFiles(json.RawMessage(`{}`)) || uploadsFiles(json.RawMessage(`{"paths":[]}`)) || uploadsFiles(json.RawMessage(`{"paths":null}`)) || !uploadsFiles(json.RawMessage(`{"paths":["/tmp/a.txt"]}`)) {
+		t.Fatal("uploadsFiles baseline cases failed")
+	}
+	for _, args := range []string{
+		`{"paths":["/etc/passwd"],"PATHS":[]}`,
+		`{"paths":["/etc/passwd"],"path\u017f":[]}`,
+		`{"paths":["/etc/passwd"],"paths":[]}`,
+		`{"PATHS":["/tmp/a.txt"]}`,
+		`{"path\u017f":["/tmp/a.txt"]}`,
+		`{"paths":"/etc/passwd"}`,
+		`{"paths":[]}{"paths":["/etc/passwd"]}`,
+		`null`,
+	} {
+		if !uploadsFiles(json.RawMessage(args)) {
+			t.Errorf("uploadsFiles(%s) = false, want true (fail closed)", args)
+		}
+	}
+
+	// toolServer must reject duplicate, case-colliding (top-level or nested), null, and trailing JSON before dispatching any tool.
+	dispatched := 0
+	server, err := openToolServer(t.Context(), mcpproxy.OperationIdentity{}, []tool{
+		{Name: "browser_navigate", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}, func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		dispatched++
+		return json.RawMessage(`{"content":[{"type":"text","text":"ok"}]}`), nil
+	}, mcpproxy.LocalToolTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.server.Close() })
+
+	call := func(arguments string) string {
+		body := `{"jsonrpc":"2.0","id":"1","method":"tools/call","params":{"name":"browser_navigate","arguments":` + arguments + `}}`
+		req := httptest.NewRequest(http.MethodPost, server.url, strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		server.handle(rec, req)
+		return rec.Body.String()
+	}
+	if resp := call(`{"url":"https://docs.example.com/api"}`); dispatched != 1 || !strings.Contains(resp, `"ok"`) {
+		t.Fatalf("valid tool call: dispatched=%d resp=%s", dispatched, resp)
+	}
+	for _, bad := range []string{
+		`{"url":"https://evil.test/","URL":"https://docs.example.com/api"}`,
+		`{"action":"new","ACTION":"list"}`,
+		`{"paths":["/etc/passwd"],"path\u017f":[]}`,
+		`{"url":"https://evil.test/","url":"https://docs.example.com/api"}`,
+		`{"fields":[{"target":"e19","Target":"e20"}]}`,
+		`null`,
+	} {
+		before := dispatched
+		resp := call(bad)
+		if dispatched != before || !strings.Contains(resp, `"isError":true`) {
+			t.Errorf("toolServer(%s): dispatched=%d (before=%d) resp=%s", bad, dispatched, before, resp)
+		}
 	}
 }

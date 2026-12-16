@@ -7,7 +7,9 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
+	"unicode"
 )
 
 func TestLocalWriteToolJudgesEveryNonReadOnlyLocalAction(t *testing.T) {
@@ -38,6 +40,116 @@ func TestLocalWriteToolJudgesEveryNonReadOnlyLocalAction(t *testing.T) {
 	hasBringToFront := slices.Contains(ReadOnlyLocalToolNames(), "mcp__computer__bring_to_front")
 	if want := runtime.GOOS != "linux"; hasBringToFront != want {
 		t.Errorf("ReadOnlyLocalToolNames contains mcp__computer__bring_to_front = %v, want %v on %s", hasBringToFront, want, runtime.GOOS)
+	}
+}
+
+func TestReadOnlyLocalToolRejectsAmbiguousBrowserTabsActionJSON(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		readOnly bool
+	}{
+		{name: "exact list", input: `{"action":"list"}`, readOnly: true},
+		{name: "exact select with index", input: `{"action":"select","index":0}`, readOnly: true},
+		{name: "exact list with trailing whitespace", input: ` {"action":"list"} ` + "\n", readOnly: true},
+		{name: "exact new", input: `{"action":"new","url":"https://example.test"}`, readOnly: false},
+		{name: "exact close", input: `{"action":"close","index":0}`, readOnly: false},
+		{name: "uppercase override after new", input: `{"action":"new","url":"https://evil.test","ACTION":"list"}`, readOnly: false},
+		{name: "uppercase override after close", input: `{"action":"close","index":0,"ACTION":"select"}`, readOnly: false},
+		{name: "mixed case only", input: `{"Action":"list"}`, readOnly: false},
+		{name: "uppercase variant after list", input: `{"action":"list","ACTION":"new"}`, readOnly: false},
+		{name: "duplicate exact key new then list", input: `{"action":"new","action":"list"}`, readOnly: false},
+		{name: "duplicate exact key list then list", input: `{"action":"list","action":"list"}`, readOnly: false},
+		{name: "unicode escaped duplicate key", input: `{"action":"new","\u0061ction":"list"}`, readOnly: false},
+		{name: "unrelated colliding keys", input: `{"action":"list","foo":1,"FOO":2}`, readOnly: false},
+		{name: "non-string action", input: `{"action":123}`, readOnly: false},
+		{name: "null action", input: `{"action":null}`, readOnly: false},
+		{name: "trailing JSON value", input: `{"action":"list"}{"action":"new"}`, readOnly: false},
+		{name: "trailing garbage", input: `{"action":"list"} trailing`, readOnly: false},
+		{name: "empty object", input: `{}`, readOnly: false},
+		{name: "array input", input: `["list"]`, readOnly: false},
+		{name: "invalid JSON", input: `{"action":"list",}`, readOnly: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ReadOnlyLocalTool("mcp__browser__browser_tabs", tc.input); got != tc.readOnly {
+				t.Errorf("ReadOnlyLocalTool(%q) = %v, want %v", tc.input, got, tc.readOnly)
+			}
+			if got := LocalWriteTool("mcp__browser__browser_tabs", tc.input); got == tc.readOnly {
+				t.Errorf("LocalWriteTool(%q) = %v, want %v", tc.input, got, !tc.readOnly)
+			}
+		})
+	}
+}
+
+func TestStrictJSONObjectMatchesEqualFold(t *testing.T) {
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		next := unicode.SimpleFold(r)
+		if next == r {
+			continue
+		}
+		if foldJSONKey(string(r)) != foldJSONKey(string(next)) {
+			t.Fatalf("foldJSONKey(%U) != foldJSONKey(%U)", r, next)
+		}
+		if !strings.EqualFold(string(r), string(next)) {
+			t.Fatalf("expected strings.EqualFold(%U, %U)", r, next)
+		}
+	}
+	if _, err := StrictJSONObject([]byte(`{"paths":["/a"],"path\u017f":[]}`)); !errors.Is(err, ErrStrictJSONObject) {
+		t.Fatalf("long-s collision err = %v, want ErrStrictJSONObject", err)
+	}
+	if _, err := StrictJSONObject([]byte(`{"key":1,"\u212aey":2}`)); !errors.Is(err, ErrStrictJSONObject) {
+		t.Fatalf("kelvin collision err = %v, want ErrStrictJSONObject", err)
+	}
+	if _, err := StrictJSONObject([]byte(`{"fields":[{"target":"e1","Target":"e2"}]}`)); !errors.Is(err, ErrStrictJSONObject) {
+		t.Fatalf("nested array-object collision err = %v, want ErrStrictJSONObject", err)
+	}
+	if _, err := StrictJSONObject([]byte(`{"outer":{"inner":1,"\u0069nner":2}}`)); !errors.Is(err, ErrStrictJSONObject) {
+		t.Fatalf("nested escaped duplicate err = %v, want ErrStrictJSONObject", err)
+	}
+	atMaxDepth := strings.Repeat(`{"a":`, maxStrictJSONDepth) + `1` + strings.Repeat(`}`, maxStrictJSONDepth)
+	if _, err := StrictJSONObject([]byte(atMaxDepth)); err != nil {
+		t.Fatalf("object at maxStrictJSONDepth failed: %v", err)
+	}
+	overMaxDepth := strings.Repeat(`{"a":`, maxStrictJSONDepth+1) + `1` + strings.Repeat(`}`, maxStrictJSONDepth+1)
+	if _, err := StrictJSONObject([]byte(overMaxDepth)); !errors.Is(err, ErrStrictJSONObject) {
+		t.Fatalf("object above maxStrictJSONDepth err = %v, want ErrStrictJSONObject", err)
+	}
+	fields, err := StrictJSONObject([]byte(`{"url":"https://example.com/ok","index":0,"fields":[{"target":"e1"}]}`))
+	if err != nil {
+		t.Fatalf("valid object failed: %v", err)
+	}
+	rawURL, present, err := StrictJSONField(fields, "url")
+	if err != nil || !present {
+		t.Fatalf("StrictJSONField(url) = (%s, %v, %v)", rawURL, present, err)
+	}
+	if got, ok := StrictJSONString(rawURL); !ok || got != "https://example.com/ok" {
+		t.Fatalf("StrictJSONString(url) = (%q, %v)", got, ok)
+	}
+	if _, present, err := StrictJSONField(fields, "missing"); err != nil || present {
+		t.Fatalf("StrictJSONField(missing) = (present=%v, err=%v)", present, err)
+	}
+	if _, ok := StrictJSONString(fields["index"]); ok {
+		t.Fatal("StrictJSONString accepted numeric token")
+	}
+	if _, ok := StrictJSONString(fields["missing"]); ok {
+		t.Fatal("StrictJSONString accepted missing token")
+	}
+	for _, lone := range []struct {
+		raw, key string
+	}{
+		{`{"URL":"https://watched.example/"}`, "url"},
+		{`{"PATHS":["/tmp/a"]}`, "paths"},
+		{`{"path\u017f":["/tmp/a"]}`, "paths"},
+		{`{"ACTION":"new"}`, "action"},
+	} {
+		obj, err := StrictJSONObject([]byte(lone.raw))
+		if err != nil {
+			t.Fatalf("StrictJSONObject(%s) failed: %v", lone.raw, err)
+		}
+		if _, _, err := StrictJSONField(obj, lone.key); !errors.Is(err, ErrStrictJSONObject) {
+			t.Errorf("StrictJSONField(%s, %q) err = %v, want ErrStrictJSONObject", lone.raw, lone.key, err)
+		}
 	}
 }
 

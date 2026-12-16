@@ -1,6 +1,7 @@
 package mcpproxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -128,6 +129,12 @@ func (s *Set) ReviewTool(ctx context.Context, server, name string, args json.Raw
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if len(bytes.TrimSpace(args)) == 0 {
+		args = json.RawMessage(`{}`)
+	}
+	if _, err := permission.StrictJSONObject(args); err != nil {
+		return errors.New("invalid UI action arguments")
 	}
 	if identity.BeforeToolCall != nil {
 		if err := identity.BeforeToolCall(); err != nil {

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -85,7 +86,10 @@ func (op *operation) nativeBrowserCall(ctx context.Context, name string, args js
 	if err != nil {
 		return nil, err
 	}
-	requestedURL := requestedNavigateURL(name, args)
+	requestedURL, err := requestedNavigateURL(name, args)
+	if err != nil {
+		return nil, err
+	}
 	op.manager.retryCleanup()
 	// Calls of one task take turns from here on: switching to the owner's
 	// Chrome below ends the session an earlier call may still be using.
@@ -383,7 +387,8 @@ func (op *operation) userChromeCallTimed(ctx context.Context, chrome *browserCon
 		}
 	}
 	if err == nil && failure == nil {
-		result = op.annotateBotWall(result, botWallChannelUserChrome, requestedNavigateURL(name, args))
+		navURL, _ := requestedNavigateURL(name, args)
+		result = op.annotateBotWall(result, botWallChannelUserChrome, navURL)
 	}
 	return result, err
 }
@@ -398,12 +403,26 @@ func lingerFileAccessError(extensionID string) error {
 }
 
 // uploadsFiles reports whether browser_file_upload arguments name files; a
-// call without paths only cancels the file chooser.
+// call without paths only cancels the file chooser. Ambiguous, noncanonical,
+// or malformed payloads fail closed so extension file-access guards are not
+// skipped.
 func uploadsFiles(args json.RawMessage) bool {
-	var input struct {
-		Paths []string `json:"paths"`
+	fields, err := permission.StrictJSONObject(args)
+	if err != nil {
+		return true
 	}
-	return json.Unmarshal(args, &input) == nil && len(input.Paths) > 0
+	rawPaths, present, fieldErr := permission.StrictJSONField(fields, "paths")
+	if fieldErr != nil {
+		return true
+	}
+	if !present {
+		return false
+	}
+	var paths []string
+	if json.Unmarshal(rawPaths, &paths) != nil {
+		return true
+	}
+	return len(paths) > 0
 }
 
 // holdBrowserCalls admits one browser call of this Operation at a time. The
@@ -1204,18 +1223,42 @@ func isChallengeProviderSite(site string) bool {
 	return challengeProviderSites[site]
 }
 
-func requestedNavigateURL(name string, args json.RawMessage) string {
+func requestedNavigateURL(name string, args json.RawMessage) (string, error) {
 	if name != "browser_navigate" && name != "browser_tabs" {
-		return ""
+		return "", nil
 	}
-	var params struct {
-		URL    string `json:"url"`
-		Action string `json:"action"`
+	fields, err := permission.StrictJSONObject(args)
+	if err != nil {
+		return "", codedErrorf("COMPUTER_BROWSER_REFUSED", "invalid %s arguments: %w", name, errNotSent)
 	}
-	if json.Unmarshal(args, &params) != nil || (name == "browser_tabs" && params.Action != "new") {
-		return ""
+	if name == "browser_tabs" {
+		rawAction, present, fieldErr := permission.StrictJSONField(fields, "action")
+		if fieldErr != nil {
+			return "", codedErrorf("COMPUTER_BROWSER_REFUSED", "invalid %s arguments: %w", name, errNotSent)
+		}
+		if !present {
+			return "", nil
+		}
+		action, ok := permission.StrictJSONString(rawAction)
+		if !ok {
+			return "", codedErrorf("COMPUTER_BROWSER_REFUSED", "invalid %s arguments: %w", name, errNotSent)
+		}
+		if action != "new" {
+			return "", nil
+		}
 	}
-	return strings.TrimSpace(params.URL)
+	rawURL, present, fieldErr := permission.StrictJSONField(fields, "url")
+	if fieldErr != nil {
+		return "", codedErrorf("COMPUTER_BROWSER_REFUSED", "invalid %s arguments: %w", name, errNotSent)
+	}
+	if !present {
+		return "", nil
+	}
+	target, ok := permission.StrictJSONString(rawURL)
+	if !ok {
+		return "", codedErrorf("COMPUTER_BROWSER_REFUSED", "invalid %s arguments: %w", name, errNotSent)
+	}
+	return strings.TrimSpace(target), nil
 }
 
 func (op *operation) getLastBrowserURL() string {
