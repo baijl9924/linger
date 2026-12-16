@@ -351,31 +351,47 @@ type shellPaths struct {
 	places    []string
 }
 
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isWindowsDrivePath(path string) bool {
+	return len(path) >= 3 && isASCIIAlpha(path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/')
+}
+
 // normalizeMSYSDrivePath converts a Git Bash / MSYS drive path such as
 // "/c/Users/alice/work" into "C:\Users\alice\work" when workspace is a
 // Windows drive path, leaving POSIX paths and non-drive paths untouched.
 func normalizeMSYSDrivePath(path, workspace string) string {
-	if len(workspace) < 3 || workspace[1] != ':' || (workspace[2] != '\\' && workspace[2] != '/') {
+	if !isWindowsDrivePath(workspace) {
 		return path
 	}
-	if len(path) < 3 || path[0] != '/' || path[2] != '/' {
+	if len(path) < 3 || path[0] != '/' || path[2] != '/' || !isASCIIAlpha(path[1]) {
 		return path
 	}
-	drive := path[1]
-	if !((drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')) {
-		return path
-	}
-	return strings.ToUpper(string(drive)) + ":" + strings.ReplaceAll(path[2:], "/", `\`)
+	return strings.ToUpper(string(path[1])) + ":" + strings.ReplaceAll(path[2:], "/", `\`)
 }
 
 func (p *shellPaths) inside(path string) bool {
+	return p.check(path, false)
+}
+
+// writable reports whether path stays inside the workspace without touching
+// any protected entry (see protectedPaths in codex_patch.go), symbolic link or
+// directory junction, alternate data stream, or existing hard-linked file.
+func (p *shellPaths) writable(path string) bool {
+	return p.check(path, true)
+}
+
+func (p *shellPaths) check(path string, rejectProtected bool) bool {
 	if path == "" || slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
 		return false
 	}
 	path = normalizeMSYSDrivePath(path, p.workspace)
-	// A leading slash or backslash is rooted in POSIX/Git Bash shells and
-	// drive-relative on Windows, never a path relative to the workspace.
-	if (strings.HasPrefix(path, "/") || strings.HasPrefix(path, `\`)) && !filepath.IsAbs(path) {
+	// Reject POSIX/Git Bash rooted paths on Windows, Windows drive-relative
+	// paths (such as C:.git/config), and any other non-absolute volume path
+	// before joining against place.
+	if !filepath.IsAbs(path) && (strings.HasPrefix(path, "/") || strings.HasPrefix(path, `\`) || filepath.VolumeName(path) != "") {
 		return false
 	}
 	for _, place := range p.places {
@@ -386,18 +402,30 @@ func (p *shellPaths) inside(path string) bool {
 			}
 			resolved = filepath.Join(place, path)
 		}
-		if !withinWorkspace(p.workspace, filepath.Clean(resolved)) {
+		clean := filepath.Clean(resolved)
+		root, finalTarget, ok := resolveWithinWorkspace(p.workspace, clean)
+		if !ok {
+			return false
+		}
+		if rejectProtected && (hasRelativeADS(root, p.workspace, clean) || traversesWorkspaceLink(root, p.workspace, clean) || hasProtectedSegment(p.workspace, clean) || hasProtectedSegment(root, clean) || hasProtectedSegment(root, finalTarget) || hasMultipleLinks(finalTarget)) {
 			return false
 		}
 	}
 	return true
 }
 
-// redirects reports whether every redirection reads or writes a workspace
-// file or /dev/null.
+// redirects reports whether every redirection reads a workspace file or writes
+// an ordinary workspace file or /dev/null.
 func (p *shellPaths) redirects(step shellStep) bool {
 	for _, redirect := range step.redirects {
-		if redirect.op != "2>&1" && !(redirect.target == "/dev/null" && redirect.op != "<") && !p.inside(redirect.target) {
+		switch {
+		case redirect.op == "2>&1":
+		case redirect.op == "<":
+			if !p.inside(redirect.target) {
+				return false
+			}
+		case redirect.target == "/dev/null":
+		case !p.writable(redirect.target):
 			return false
 		}
 	}
@@ -434,7 +462,7 @@ func (p *shellPaths) write(step shellStep) bool {
 		for _, arg := range args {
 			switch {
 			case arg == "-p":
-			case strings.HasPrefix(arg, "-") || !p.inside(arg):
+			case strings.HasPrefix(arg, "-") || !p.writable(arg):
 				return false
 			default:
 				paths++
@@ -446,7 +474,7 @@ func (p *shellPaths) write(step shellStep) bool {
 		for _, arg := range args {
 			switch {
 			case arg == "-a":
-			case strings.HasPrefix(arg, "-") || !p.inside(arg):
+			case strings.HasPrefix(arg, "-") || !p.writable(arg):
 				return false
 			default:
 				paths++
@@ -540,15 +568,16 @@ func readOnlyCommand(words []string) bool {
 	return false
 }
 
-// withinWorkspace reports whether an absolute path stays in the workspace,
-// following the links of the part of it that already exists.
-func withinWorkspace(workspace, path string) bool {
+// resolveWithinWorkspace resolves an absolute path inside the workspace,
+// following the links of the part of it that already exists, and returns the
+// canonical workspace root and target path.
+func resolveWithinWorkspace(workspace, path string) (string, string, bool) {
 	if workspace == "" || !filepath.IsAbs(workspace) || !filepath.IsAbs(path) {
-		return false
+		return "", "", false
 	}
 	root, err := finalpath.Resolve(workspace)
 	if err != nil {
-		return false
+		return "", "", false
 	}
 	existing, rest := path, ""
 	for {
@@ -557,16 +586,106 @@ func withinWorkspace(workspace, path string) bool {
 		}
 		parent := filepath.Dir(existing)
 		if parent == existing {
-			return false
+			return "", "", false
 		}
 		rest = filepath.Join(filepath.Base(existing), rest)
 		existing = parent
 	}
 	resolved, err := finalpath.Resolve(existing)
 	if err != nil {
+		return "", "", false
+	}
+	finalTarget := filepath.Join(resolved, rest)
+	if !lexicallyWithin(root, finalTarget) {
+		return "", "", false
+	}
+	return root, finalTarget, true
+}
+
+func workspaceRelative(root, workspace, target string) (string, string, bool) {
+	if relative, err := filepath.Rel(root, target); err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return root, relative, true
+	}
+	if relative, err := filepath.Rel(workspace, target); err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return workspace, relative, true
+	}
+	return "", "", false
+}
+
+// hasRelativeADS reports whether the workspace-relative target path contains a
+// colon (such as NTFS alternate data stream syntax host:stream or host::$DATA),
+// without rejecting POSIX workspaces whose ancestor directory contains a colon.
+func hasRelativeADS(root, workspace, target string) bool {
+	_, relative, ok := workspaceRelative(root, workspace, target)
+	if !ok {
+		return true
+	}
+	return strings.Contains(relative, ":")
+}
+
+// traversesWorkspaceLink reports whether any existing component of target
+// inside the workspace is a symbolic link or directory junction (matching
+// codex_patch.go). Non-link Windows reparse points (ModeIrregular where
+// os.Readlink fails) are not treated as links.
+func traversesWorkspaceLink(root, workspace, target string) bool {
+	base, relative, ok := workspaceRelative(root, workspace, target)
+	if !ok {
+		return true
+	}
+	if relative == "." {
 		return false
 	}
-	return lexicallyWithin(root, filepath.Join(resolved, rest))
+	current := base
+	for _, part := range strings.Split(relative, string(filepath.Separator)) {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if err != nil {
+			return !os.IsNotExist(err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+		if info.Mode()&os.ModeIrregular != 0 {
+			if _, readErr := os.Readlink(current); readErr == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasProtectedSegment(root, target string) bool {
+	relative, err := filepath.Rel(root, target)
+	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return false
+	}
+	for _, part := range strings.Split(relative, string(filepath.Separator)) {
+		if isProtectedName(part) {
+			return true
+		}
+	}
+	return false
+}
+
+// isProtectedName reports whether a path component names a protected entry,
+// accounting for NTFS alternate data stream suffixes, trailing dots/spaces,
+// and Unicode case-folding aliases.
+func isProtectedName(name string) bool {
+	base, _, _ := strings.Cut(name, ":")
+	cleaned := strings.TrimRight(base, ". ")
+	if !strings.HasPrefix(cleaned, ".") {
+		return false
+	}
+	if protectedPaths[strings.ToLower(cleaned)] {
+		return true
+	}
+	upper := strings.ToUpper(cleaned)
+	for entry := range protectedPaths {
+		if strings.EqualFold(cleaned, entry) || upper == strings.ToUpper(entry) {
+			return true
+		}
+	}
+	return false
 }
 
 func lexicallyWithin(root, path string) bool {
