@@ -11,7 +11,11 @@ import {
   type CanonicalSkillPackageFile,
   computeSkillPackageSha256,
 } from "./skill-package.js";
-import { normalizeWorkspaceLogicalPath } from "./host-file-reader.js";
+import {
+  normalizeWorkspaceLogicalPath,
+  windowsWslPathIsAlias,
+  WSL_UNC,
+} from "./host-file-reader.js";
 import { isExcludedPublicationEntry } from "./publication-filter.js";
 
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
@@ -301,7 +305,8 @@ const captureFolderWitness = async (
     if (
       !canonicalRoot.isDirectory() ||
       canonicalRoot.isSymbolicLink() ||
-      !sameIdentity(requestedRoot, canonicalRoot)
+      !sameIdentity(requestedRoot, canonicalRoot) ||
+      isWslPathAlias(requestedRootPath, canonicalRootPath)
     ) {
       throw unavailable("Authorized workspace root is unavailable");
     }
@@ -312,7 +317,7 @@ const captureFolderWitness = async (
       signal.throwIfAborted();
       currentPath = path.join(currentPath, segment);
       const metadata = await lstat(currentPath, { bigint: true });
-      if (metadata.isSymbolicLink()) {
+      if (metadata.isSymbolicLink() || (await isWslSymlinkAlias(currentPath))) {
         throw new ContextSkillFolderPackError(
           "unsupported_entry_type",
           "Skill folder path must not contain symbolic links",
@@ -328,6 +333,12 @@ const captureFolderWitness = async (
       });
     }
     const resolvedFolder = await realpath(currentPath);
+    if (isWslPathAlias(currentPath, resolvedFolder)) {
+      throw new ContextSkillFolderPackError(
+        "unsupported_entry_type",
+        "Skill folder path must not contain symbolic links",
+      );
+    }
     if (!containsHostPath(canonicalRootPath, resolvedFolder)) {
       throw unavailable("Skill folder escaped the authorized workspace");
     }
@@ -360,7 +371,11 @@ const walkDirectory = async (options: {
     ? path.join(options.rootPath, ...options.relativePath.split("/"))
     : options.rootPath;
   const before = await lstat(absoluteDirectory, { bigint: true });
-  if (!before.isDirectory() || before.isSymbolicLink()) {
+  if (
+    !before.isDirectory() ||
+    before.isSymbolicLink() ||
+    (await isWslSymlinkAlias(absoluteDirectory))
+  ) {
     throw changed(
       `Skill folder directory changed: ${displayPath(options.relativePath)}`,
     );
@@ -385,7 +400,7 @@ const walkDirectory = async (options: {
     assertPackagePath(relativePath, options.limits.maxPathBytes);
     const absolutePath = path.join(absoluteDirectory, name.value);
     const metadata = await lstat(absolutePath, { bigint: true });
-    if (metadata.isSymbolicLink()) {
+    if (metadata.isSymbolicLink() || (await isWslSymlinkAlias(absolutePath))) {
       throw new ContextSkillFolderPackError(
         "unsupported_entry_type",
         `Skill folder contains a symbolic link: ${relativePath}`,
@@ -432,6 +447,7 @@ const walkDirectory = async (options: {
   if (
     !after.isDirectory() ||
     after.isSymbolicLink() ||
+    (await isWslSymlinkAlias(absoluteDirectory)) ||
     !sameStableMetadata(before, after) ||
     !sameEncodedNames(names, afterNames)
   ) {
@@ -518,6 +534,11 @@ const snapshotFile = async (options: {
       );
     }
     const resolvedPath = await realpath(options.absolutePath);
+    if (isWslPathAlias(options.absolutePath, resolvedPath)) {
+      throw changed(
+        `Skill file became a symbolic link: ${options.relativePath}`,
+      );
+    }
     if (!containsHostPath(options.canonicalRootPath, resolvedPath)) {
       throw changed(`Skill file escaped its folder: ${options.relativePath}`);
     }
@@ -533,6 +554,7 @@ const snapshotFile = async (options: {
     if (
       !after.isFile() ||
       currentPath.isSymbolicLink() ||
+      (await isWslSymlinkAlias(options.absolutePath)) ||
       !currentPath.isFile() ||
       !sameStableMetadata(before, after) ||
       !sameStableMetadata(after, currentPath) ||
@@ -598,7 +620,8 @@ const verifySnapshot = async (
     !requestedRoot.isDirectory() ||
     canonicalRoot.isSymbolicLink() ||
     !canonicalRoot.isDirectory() ||
-    !sameIdentity(requestedRoot, canonicalRoot)
+    !sameIdentity(requestedRoot, canonicalRoot) ||
+    (await isWslSymlinkAlias(witness.requestedRootPath))
   ) {
     throw changed("Authorized workspace root changed while packing Skill");
   }
@@ -607,6 +630,7 @@ const verifySnapshot = async (
     const current = await lstat(entry.absolutePath, { bigint: true });
     if (
       current.isSymbolicLink() ||
+      (await isWslSymlinkAlias(entry.absolutePath)) ||
       !current.isDirectory() ||
       !sameIdentity(entry, current)
     ) {
@@ -618,6 +642,7 @@ const verifySnapshot = async (
     const current = await lstat(file.absolutePath, { bigint: true });
     if (
       current.isSymbolicLink() ||
+      (await isWslSymlinkAlias(file.absolutePath)) ||
       !current.isFile() ||
       !sameStableMetadata(file.metadata, current)
     ) {
@@ -637,6 +662,7 @@ const verifySnapshot = async (
       !before.isDirectory() ||
       after.isSymbolicLink() ||
       !after.isDirectory() ||
+      (await isWslSymlinkAlias(directory.absolutePath)) ||
       !sameStableMetadata(directory.metadata, before) ||
       !sameStableMetadata(before, after) ||
       !sameEncodedNameBuffers(directory.encodedNames, names)
@@ -1053,6 +1079,33 @@ const containsHostPath = (root: string, candidate: string): boolean => {
     (!relative.startsWith("..") && !path.isAbsolute(relative))
   );
 };
+
+const EXTENDED_UNC_PREFIX = /^[\\/]{2}\?[\\/]UNC[\\/]/iu;
+
+const normalizeWindowsWslPath = (value: string): string | null => {
+  if (process.platform !== "win32") return null;
+  const unextended = value.replace(EXTENDED_UNC_PREFIX, "\\\\");
+  const resolved = path.win32
+    .normalize(path.win32.resolve(process.cwd(), unextended))
+    .replace(EXTENDED_UNC_PREFIX, "\\\\")
+    .replace(/\\+$/u, "");
+  return WSL_UNC.test(resolved) ? resolved : null;
+};
+
+const isWslPathAlias = (requested: string, canonical: string): boolean => {
+  const normalizedRequested = normalizeWindowsWslPath(requested);
+  if (normalizedRequested === null) return false;
+  const normalizedCanonical =
+    normalizeWindowsWslPath(canonical) ??
+    path.win32.normalize(canonical).replace(/\\+$/u, "");
+  return windowsWslPathIsAlias(normalizedRequested, normalizedCanonical);
+};
+
+// The Windows WSL UNC 9P provider follows symlinks in lstat, so compare
+// canonical realpath names whenever a path targets a WSL UNC share.
+const isWslSymlinkAlias = async (targetPath: string): Promise<boolean> =>
+  normalizeWindowsWslPath(targetPath) !== null &&
+  isWslPathAlias(targetPath, await realpath(targetPath));
 
 const displayPath = (value: string): string => value || ".";
 
