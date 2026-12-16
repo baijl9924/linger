@@ -25,18 +25,6 @@ const BLOCKED_CDP_METHODS: ReadonlySet<string> = new Set([
   "Browser.addPrivacySandboxEnrollmentOverride",
   // Deprecated Page alias for browser-wide download path redirection.
   "Page.setDownloadBehavior",
-  // Cross-target / browser-context escape primitives.
-  "Target.createTarget",
-  "Target.closeTarget",
-  "Target.attachToTarget",
-  "Target.attachToBrowserTarget",
-  "Target.activateTarget",
-  "Target.createBrowserContext",
-  "Target.disposeBrowserContext",
-  "Target.exposeDevToolsProtocol",
-  "Target.getTargets",
-  "Target.setDiscoverTargets",
-  "Target.setRemoteLocations",
 ]);
 
 const BLOCKED_CDP_DOMAINS: readonly string[] = [
@@ -94,9 +82,37 @@ export function assertAllowedCdpMethod(
       `${method} is not allowed: it changes or reads browser-wide state outside the owned tab`,
     );
   }
-  if (method === "Target.getTargetInfo" && params?.["targetId"] !== undefined) {
+  // Target.* uses a fail-closed allowlist: only the three owned-tab commands
+  // below are permitted so other existing and future Target.* methods default
+  // to blocked.
+  if (method.startsWith("Target.")) {
+    if (method === "Target.getTargetInfo") {
+      if (params?.["targetId"] !== undefined) {
+        throw new Error(
+          "Target.getTargetInfo with an explicit targetId is not allowed outside the owned tab",
+        );
+      }
+      return;
+    }
+    if (method === "Target.setAutoAttach") {
+      const autoAttach = params?.["autoAttach"];
+      if (typeof autoAttach !== "boolean") {
+        throw new Error(
+          "Target.setAutoAttach requires a boolean autoAttach parameter",
+        );
+      }
+      if (autoAttach && params?.["flatten"] !== true) {
+        throw new Error(
+          "Target.setAutoAttach requires flatten: true so child targets remain subject to CDP policy",
+        );
+      }
+      return;
+    }
+    if (method === "Target.detachFromTarget") {
+      return;
+    }
     throw new Error(
-      "Target.getTargetInfo with an explicit targetId is not allowed outside the owned tab",
+      `${method} is not allowed: it changes or reads browser-wide state outside the owned tab`,
     );
   }
   if (method === "Page.navigate") {

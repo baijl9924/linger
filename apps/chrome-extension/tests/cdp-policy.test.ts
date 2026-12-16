@@ -37,10 +37,22 @@ describe("cdp-policy", () => {
       "Browser.setDockTile",
       "Page.setDownloadBehavior",
       "Target.createTarget",
+      "Target.closeTarget",
       "Target.attachToTarget",
       "Target.attachToBrowserTarget",
+      "Target.autoAttachRelated",
+      "Target.activateTarget",
+      "Target.createBrowserContext",
+      "Target.disposeBrowserContext",
+      "Target.exposeDevToolsProtocol",
+      "Target.getBrowserContexts",
+      "Target.getDevToolsTarget",
       "Target.getTargets",
+      "Target.openDevTools",
+      "Target.sendMessageToTarget",
       "Target.setDiscoverTargets",
+      "Target.setRemoteLocations",
+      "Target.futureUnknownMethod",
       "Extensions.loadUnpacked",
       "SystemInfo.getInfo",
       "Tracing.start",
@@ -56,7 +68,58 @@ describe("cdp-policy", () => {
       assertAllowedCdpMethod("Target.getTargetInfo", { targetId: "other-tab" }),
     ).toThrow(/not allowed/u);
 
+    // Parameterized cross-target tunneling methods must also be rejected.
+    expect(() =>
+      assertAllowedCdpMethod("Target.sendMessageToTarget", {
+        sessionId: "child-session-1",
+        message: JSON.stringify({ id: 1, method: "Network.getAllCookies" }),
+      }),
+    ).toThrow(/not allowed/u);
+    expect(() =>
+      assertAllowedCdpMethod("Target.autoAttachRelated", {
+        targetId: "other-target-1",
+        waitForDebuggerOnStart: false,
+      }),
+    ).toThrow(/not allowed/u);
+
+    // Target.setAutoAttach requires a boolean autoAttach parameter, and must
+    // use flatten: true when enabling so child targets cannot tunnel inner CDP
+    // commands past assertAllowedCdpMethod.
+    for (const malformedAutoAttach of [
+      undefined,
+      {},
+      { flatten: true },
+      { autoAttach: "true", flatten: true },
+      { autoAttach: 1, flatten: true },
+    ]) {
+      expect(() =>
+        assertAllowedCdpMethod("Target.setAutoAttach", malformedAutoAttach),
+      ).toThrow(/autoAttach/u);
+    }
+    for (const badAutoAttach of [
+      { autoAttach: true, waitForDebuggerOnStart: false },
+      { autoAttach: true, waitForDebuggerOnStart: false, flatten: false },
+      { autoAttach: true, waitForDebuggerOnStart: false, flatten: "true" },
+      { autoAttach: true, waitForDebuggerOnStart: false, flatten: 1 },
+      { autoAttach: true, waitForDebuggerOnStart: false, flatten: null },
+    ]) {
+      expect(() =>
+        assertAllowedCdpMethod("Target.setAutoAttach", badAutoAttach),
+      ).toThrow(/flatten/u);
+    }
+    for (const validAutoAttach of [
+      { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+      { autoAttach: false, waitForDebuggerOnStart: false },
+      { autoAttach: false, waitForDebuggerOnStart: false, flatten: false },
+      { autoAttach: false, waitForDebuggerOnStart: false, flatten: true },
+    ]) {
+      expect(() =>
+        assertAllowedCdpMethod("Target.setAutoAttach", validAutoAttach),
+      ).not.toThrow();
+    }
+
     for (const allowed of [
+      "Target.detachFromTarget",
       "Page.navigate",
       "Page.captureScreenshot",
       "Runtime.evaluate",

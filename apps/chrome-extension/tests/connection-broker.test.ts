@@ -748,6 +748,70 @@ describe("ConnectionBroker", () => {
       ]),
     ).rejects.toThrow(/not allowed/u);
 
+    // Non-flattened auto-attach and Target.sendMessageToTarget are rejected
+    // before reaching chrome.debugger.sendCommand, whereas flattened child
+    // sessions still traverse assertAllowedCdpMethod for every inner command.
+    const beforePolicyCommands = fake.sentCommands.length;
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId },
+        "Target.setAutoAttach",
+        { autoAttach: true, waitForDebuggerOnStart: false, flatten: false },
+      ]),
+    ).rejects.toThrow(/flatten/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId },
+        "Target.sendMessageToTarget",
+        {
+          sessionId: "child-session-1",
+          message: JSON.stringify({ id: 1, method: "Network.getAllCookies" }),
+        },
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId, sessionId: "child-session-1" },
+        "Network.getAllCookies",
+        {},
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId, sessionId: "child-session-1" },
+        "Browser.close",
+        {},
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    expect(fake.sentCommands).toHaveLength(beforePolicyCommands);
+
+    await channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+      { tabId: alphaTabId },
+      "Target.setAutoAttach",
+      { autoAttach: true, waitForDebuggerOnStart: false, flatten: true },
+    ]);
+    await channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+      { tabId: alphaTabId, sessionId: "child-session-1" },
+      "Runtime.evaluate",
+      { expression: "1 + 1" },
+    ]);
+    expect(fake.sentCommands.slice(beforePolicyCommands)).toEqual([
+      {
+        tabId: alphaTabId,
+        method: "Target.setAutoAttach",
+        params: {
+          autoAttach: true,
+          waitForDebuggerOnStart: false,
+          flatten: true,
+        },
+      },
+      {
+        tabId: alphaTabId,
+        method: "Runtime.evaluate",
+        params: { expression: "1 + 1" },
+      },
+    ]);
+
     // Popups opened from Alpha's tab inherit Alpha's session.
     const popupTab: ChromeTab = {
       id: 999,
