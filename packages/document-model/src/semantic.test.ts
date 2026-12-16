@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
 
 import {
+  attachRoomDocumentCommentAnchor,
   fingerprintRoomDocumentState,
   inspectRoomDocumentState,
   exportRoomDocumentRevision,
@@ -438,6 +439,238 @@ describe("Room Document semantic mutation model", () => {
       status: "conflicted",
       reason: "ambiguous_comment_selection",
     });
+  });
+
+  it("conflicts when replacing a Comment selection that partially overlaps another Comment", () => {
+    const initial = stateWithBlocks([
+      { id: "p1", type: "paragraph", content: "alpha beta gamma" },
+    ]);
+    const suffixOverlap = attachRoomDocumentCommentAnchor({
+      attachmentOperationId: "attach-2",
+      threadId: "thread_2",
+      stateBytes: attachRoomDocumentCommentAnchor({
+        attachmentOperationId: "attach-1",
+        threadId: "thread_1",
+        stateBytes: initial,
+        quotedText: "alpha beta",
+        blockId: "p1",
+        contextBefore: "",
+        contextAfter: " gamma",
+      }).stateBytes,
+      quotedText: "beta gamma",
+      blockId: "p1",
+      contextBefore: "alpha ",
+      contextAfter: "",
+    }).stateBytes;
+
+    expect(
+      applyRoomDocumentSemanticMutation({
+        mutationId: "comment-replace-suffix-overlap",
+        schemaVersion: "blocknote-semantic-v1",
+        currentTitle: "Title",
+        stateBytes: suffixOverlap,
+        allowedDocumentAssetIds: [],
+        operations: [
+          {
+            kind: "replace_comment_text",
+            threadId: "thread_1",
+            replacement: "replaced",
+          },
+        ],
+      }),
+    ).toEqual({
+      status: "conflicted",
+      reason: "ambiguous_comment_selection",
+    });
+
+    const prefixOverlap = attachRoomDocumentCommentAnchor({
+      attachmentOperationId: "attach-4",
+      threadId: "thread_2",
+      stateBytes: attachRoomDocumentCommentAnchor({
+        attachmentOperationId: "attach-3",
+        threadId: "thread_1",
+        stateBytes: initial,
+        quotedText: "alpha beta",
+        blockId: "p1",
+        contextBefore: "",
+        contextAfter: " gamma",
+      }).stateBytes,
+      quotedText: "alpha",
+      blockId: "p1",
+      contextBefore: "",
+      contextAfter: " beta gamma",
+    }).stateBytes;
+
+    expect(
+      applyRoomDocumentSemanticMutation({
+        mutationId: "comment-replace-prefix-overlap",
+        schemaVersion: "blocknote-semantic-v1",
+        currentTitle: "Title",
+        stateBytes: prefixOverlap,
+        allowedDocumentAssetIds: [],
+        operations: [
+          {
+            kind: "replace_comment_text",
+            threadId: "thread_1",
+            replacement: "replaced",
+          },
+        ],
+      }),
+    ).toEqual({
+      status: "conflicted",
+      reason: "ambiguous_comment_selection",
+    });
+
+    // A selection fully enclosed by a finite outer Comment preserves both anchors
+    // without expanding either mark past its original boundaries.
+    const framed = stateWithBlocks([
+      { id: "p1", type: "paragraph", content: "start alpha beta gamma end" },
+    ]);
+    const nestedInsideOuter = attachRoomDocumentCommentAnchor({
+      attachmentOperationId: "attach-6",
+      threadId: "thread_1",
+      stateBytes: attachRoomDocumentCommentAnchor({
+        attachmentOperationId: "attach-5",
+        threadId: "thread_2",
+        stateBytes: framed,
+        quotedText: "alpha beta gamma",
+        blockId: "p1",
+        contextBefore: "start ",
+        contextAfter: " end",
+      }).stateBytes,
+      quotedText: "beta",
+      blockId: "p1",
+      contextBefore: "start alpha ",
+      contextAfter: " gamma end",
+    }).stateBytes;
+
+    const nestedResult = applyRoomDocumentSemanticMutation({
+      mutationId: "comment-replace-nested-in-outer",
+      schemaVersion: "blocknote-semantic-v1",
+      currentTitle: "Title",
+      stateBytes: nestedInsideOuter,
+      allowedDocumentAssetIds: [],
+      operations: [
+        {
+          kind: "replace_comment_text",
+          threadId: "thread_1",
+          replacement: "BETA",
+        },
+      ],
+    });
+    expect(nestedResult.status).toBe("applied");
+    if (nestedResult.status !== "applied") {
+      throw new Error("expected enclosed Comment replacement to apply");
+    }
+    expect(nestedResult.completeReferences.documentThreadIds).toEqual([
+      "thread_1",
+      "thread_2",
+    ]);
+    const applied = new Y.Doc({ gc: true });
+    try {
+      Y.applyUpdate(applied, nestedResult.stateBytes);
+      const delta = firstXmlText(
+        applied.getXmlFragment("prosemirror"),
+      ).toDelta() as Array<{
+        insert: string;
+        attributes?: Record<string, unknown>;
+      }>;
+      const segmentThreads = delta.map((segment) => ({
+        insert: segment.insert,
+        threads: Object.values(segment.attributes ?? {})
+          .filter(
+            (value): value is { threadId: string } =>
+              value !== null &&
+              typeof value === "object" &&
+              "threadId" in value &&
+              typeof value.threadId === "string",
+          )
+          .map((value) => value.threadId)
+          .sort(),
+      }));
+      expect(segmentThreads).toEqual([
+        { insert: "start ", threads: [] },
+        { insert: "alpha ", threads: ["thread_2"] },
+        { insert: "BETA", threads: ["thread_1", "thread_2"] },
+        { insert: " gamma", threads: ["thread_2"] },
+        { insert: " end", threads: [] },
+      ]);
+    } finally {
+      applied.destroy();
+    }
+
+    // Replacing an outer Comment that strictly encloses an inner Comment conflicts
+    // instead of dropping the inner anchor.
+    expect(
+      applyRoomDocumentSemanticMutation({
+        mutationId: "comment-replace-outer-over-inner",
+        schemaVersion: "blocknote-semantic-v1",
+        currentTitle: "Title",
+        stateBytes: nestedInsideOuter,
+        allowedDocumentAssetIds: [],
+        operations: [
+          {
+            kind: "replace_comment_text",
+            threadId: "thread_2",
+            replacement: "replaced outer",
+          },
+        ],
+      }),
+    ).toEqual({
+      status: "conflicted",
+      reason: "ambiguous_comment_selection",
+    });
+
+    // Inline formatting splits within a single Comment still merge cleanly.
+    const styledDoc = new Y.Doc({ gc: true });
+    let styledState: Uint8Array;
+    try {
+      Y.applyUpdate(styledDoc, initial);
+      const styledText = firstXmlText(styledDoc.getXmlFragment("prosemirror"));
+      styledText.format(6, 4, { bold: true });
+      styledState = Y.encodeStateAsUpdate(styledDoc);
+    } finally {
+      styledDoc.destroy();
+    }
+    const styledCommented = attachRoomDocumentCommentAnchor({
+      attachmentOperationId: "attach-7",
+      threadId: "thread_1",
+      stateBytes: styledState,
+      quotedText: "alpha beta",
+      blockId: "p1",
+      contextBefore: "",
+      contextAfter: " gamma",
+    }).stateBytes;
+    const styledResult = applyRoomDocumentSemanticMutation({
+      mutationId: "comment-replace-styled",
+      schemaVersion: "blocknote-semantic-v1",
+      currentTitle: "Title",
+      stateBytes: styledCommented,
+      allowedDocumentAssetIds: [],
+      operations: [
+        {
+          kind: "replace_comment_text",
+          threadId: "thread_1",
+          replacement: "unified",
+        },
+      ],
+    });
+    expect(styledResult.status).toBe("applied");
+    if (styledResult.status !== "applied") {
+      throw new Error("expected styled Comment replacement to apply");
+    }
+    const styledApplied = new Y.Doc({ gc: true });
+    try {
+      Y.applyUpdate(styledApplied, styledResult.stateBytes);
+      const styledDelta = firstXmlText(
+        styledApplied.getXmlFragment("prosemirror"),
+      ).toDelta() as Array<{ insert: string }>;
+      expect(styledDelta.map(({ insert }) => insert).join("")).toBe(
+        "unified gamma",
+      );
+    } finally {
+      styledApplied.destroy();
+    }
   });
 
   it("rejects unpinned Asset references and oversized operation lists", () => {

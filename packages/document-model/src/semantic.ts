@@ -424,19 +424,26 @@ function applyCommentTextReplacement(
           return conflict("ambiguous_comment_selection");
         }
         if (matchingMarks.length === 1 && delta.insert.length > 0) {
+          const attributes = delta.attributes ?? {};
           const previous = selections.at(-1);
           if (
             previous !== undefined &&
             previous.node === node &&
             previous.offset + previous.length === offset
           ) {
+            // Merging deltas applies only the first delta's attributes to the
+            // replacement, so differing comment marks would erase or expand
+            // another thread's anchor.
+            if (!sameCommentMarks(previous.attributes, attributes)) {
+              return conflict("ambiguous_comment_selection");
+            }
             previous.length += delta.insert.length;
           } else {
             selections.push({
               node,
               offset,
               length: delta.insert.length,
-              attributes: { ...(delta.attributes ?? {}) },
+              attributes: { ...attributes },
             });
           }
         }
@@ -461,6 +468,68 @@ function applyCommentTextReplacement(
     );
   }, operation.threadId);
   return undefined;
+}
+
+function sameCommentMarks(
+  left: Record<string, unknown>,
+  right: Record<string, unknown>,
+): boolean {
+  const leftMarks = commentMarkEntries(left);
+  const rightMarks = commentMarkEntries(right);
+  if (leftMarks.length !== rightMarks.length) return false;
+  return leftMarks.every(([name, value], index) => {
+    const [otherName, otherValue] = rightMarks[index]!;
+    return name === otherName && sameMarkValue(value, otherValue);
+  });
+}
+
+function commentMarkEntries(
+  attributes: Record<string, unknown>,
+): Array<[string, unknown]> {
+  return Object.entries(attributes)
+    .filter(([name]) => commentMarkPattern.test(name))
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+}
+
+function sameMarkValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (
+    left === null ||
+    right === null ||
+    typeof left !== "object" ||
+    typeof right !== "object"
+  ) {
+    return false;
+  }
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((item, index) => sameMarkValue(item, right[index]))
+    );
+  }
+  if (left instanceof Uint8Array || right instanceof Uint8Array) {
+    return (
+      left instanceof Uint8Array &&
+      right instanceof Uint8Array &&
+      left.byteLength === right.byteLength &&
+      left.every((byte, index) => byte === right[index])
+    );
+  }
+  if (Object.getPrototypeOf(left) !== Object.getPrototypeOf(right)) {
+    return false;
+  }
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  return leftKeys.every(
+    (key) =>
+      Object.prototype.hasOwnProperty.call(rightRecord, key) &&
+      sameMarkValue(leftRecord[key], rightRecord[key]),
+  );
 }
 
 function contiguousRange(
