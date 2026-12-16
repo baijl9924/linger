@@ -19,6 +19,7 @@ import { packDeterministicTarZst } from "../../scripts/build-app-bundles.mjs";
 import { BundleStoreModule } from "./bundle-store.js";
 import { ConfigStore } from "./config.js";
 import { EventBus, ModuleHost } from "./modules.js";
+import { resolveColdStartDaemonLaunch } from "./v2-runtime-helpers.js";
 
 const tempDirs: string[] = [];
 
@@ -425,5 +426,748 @@ describe("BundleStoreModule", () => {
     } finally {
       await restarted2.host.stop("quit");
     }
+  });
+
+  it("removes current.json when rolling back a first V2 release with no previous release", async () => {
+    const home = await makeTempDir("linger-rollback-baseline-");
+    const { store, host } = await startStore(home);
+    try {
+      const desc = makeDescriptor("0.2.15", "aaaa11111111");
+      await store.writeReleaseDescriptor(desc);
+      const daemonBin = path.join(
+        home,
+        desc.modules.backend.path,
+        "computer-daemon",
+        "linger-computer-daemon",
+      );
+      await mkdir(path.dirname(daemonBin), { recursive: true });
+      await writeFile(daemonBin, "broken-daemon", "utf8");
+
+      await store.beginPending({
+        appVersion: "0.2.15",
+        releaseFile: "releases/0.2.15/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+      expect((await store.readCurrent())?.appVersion).toBe("0.2.15");
+      expect(await store.readPrevious()).toBeUndefined();
+
+      const restored = await store.rollbackToPrevious(
+        "0.2.15",
+        "crash-watchdog",
+        "crashed twice",
+      );
+      expect(restored).toBeUndefined();
+      expect(await store.isDenylisted("0.2.15")).toBe(true);
+      expect(await store.readCurrent()).toBeUndefined();
+      expect(existsSync(path.join(home, "state", "current.json"))).toBe(false);
+
+      const coldStart = await resolveColdStartDaemonLaunch({
+        home,
+        shellVersion: "0.2.14",
+        shellDaemonPath: "/shell/linger-computer-daemon",
+        shellTeamhubCliDirectory: "/shell/teamhub-cli",
+        resourcesPath: "/shell/resources",
+        isPackaged: true,
+        platform: "linux",
+      });
+      expect(coldStart.source).toBe("shell");
+      expect(coldStart.daemonPath).toBe("/shell/linger-computer-daemon");
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("never restores failedVersion or a denylisted previous release on rollback", async () => {
+    const home = await makeTempDir("linger-rollback-repeat-");
+    const { store, host } = await startStore(home);
+    try {
+      for (const [ver, suffix] of [
+        ["0.2.14", "111111111111"],
+        ["0.2.15", "222222222222"],
+      ] as const) {
+        await store.writeReleaseDescriptor(makeDescriptor(ver, suffix));
+        await store.beginPending({
+          appVersion: ver,
+          releaseFile: `releases/${ver}/release.json`,
+          updatedAt: new Date().toISOString(),
+        });
+        await store.commitPending();
+      }
+
+      const firstRestored = await store.rollbackToPrevious(
+        "0.2.15",
+        "crash-watchdog",
+        "v2 failed",
+      );
+      expect(firstRestored?.appVersion).toBe("0.2.14");
+      expect((await store.readCurrent())?.appVersion).toBe("0.2.14");
+      expect(await store.readPrevious()).toBeUndefined();
+
+      // A subsequent rollback of 0.2.14 must clear current.json back to Shell baseline.
+      const secondRestored = await store.rollbackToPrevious(
+        "0.2.14",
+        "crash-watchdog",
+        "v1 also failed",
+      );
+      expect(secondRestored).toBeUndefined();
+      expect(await store.readCurrent()).toBeUndefined();
+      expect(await store.readPrevious()).toBeUndefined();
+      expect(await store.isDenylisted("0.2.14")).toBe(true);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("clears stale previous.json on no-current pre-commit failure and commitPending, and ignores denylisted previous", async () => {
+    const home = await makeTempDir("linger-rollback-stale-prev-");
+    const { store, host } = await startStore(home);
+    try {
+      await store.writeReleaseDescriptor(
+        makeDescriptor("0.2.14", "111111111111"),
+      );
+      await store.writeReleaseDescriptor(
+        makeDescriptor("0.2.15", "222222222222"),
+      );
+      await store.writeReleaseDescriptor(
+        makeDescriptor("0.2.16", "333333333333"),
+      );
+      // Case 1: current.json absent (Shell baseline), valid non-denylisted stale
+      // previous.json exists, 0.2.15 fails pre-commit. Stale previous.json must
+      // be removed so a follow-on commit + post-commit rollback stays on Shell.
+      const stalePrev = JSON.stringify({
+        schema: 1,
+        appVersion: "0.2.14",
+        releaseFile: "releases/0.2.14/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await writeFile(
+        path.join(home, "state", "previous.json"),
+        stalePrev,
+        "utf8",
+      );
+      await store.beginPending({
+        appVersion: "0.2.15",
+        releaseFile: "releases/0.2.15/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      const preCommit = await store.rollbackToPrevious(
+        "0.2.15",
+        "healthcheck",
+        "failed before commit",
+      );
+      expect(preCommit).toBeUndefined();
+      expect(await store.readCurrent()).toBeUndefined();
+      expect(await store.readPrevious()).toBeUndefined();
+
+      await store.beginPending({
+        appVersion: "0.2.16",
+        releaseFile: "releases/0.2.16/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+      const followOnRollback = await store.rollbackToPrevious(
+        "0.2.16",
+        "crash-watchdog",
+        "0.2.16 crashed",
+      );
+      expect(followOnRollback).toBeUndefined();
+      expect(await store.readCurrent()).toBeUndefined();
+      expect(await store.readPrevious()).toBeUndefined();
+
+      // Case 2: commitPending from Shell baseline clears any stale previous.json
+      // left on disk after promoting current.json.
+      await store.writeReleaseDescriptor(
+        makeDescriptor("0.2.18", "555555555555"),
+      );
+      await writeFile(
+        path.join(home, "state", "previous.json"),
+        stalePrev,
+        "utf8",
+      );
+      await store.beginPending({
+        appVersion: "0.2.18",
+        releaseFile: "releases/0.2.18/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+      expect(await store.readPrevious()).toBeUndefined();
+      await store.rollbackToPrevious(
+        "0.2.18",
+        "crash-watchdog",
+        "0.2.18 crashed",
+      );
+      expect(await store.readCurrent()).toBeUndefined();
+
+      // Case 3: current is 0.2.17 with a denylisted previous.json (0.2.14).
+      await store.writeReleaseDescriptor(
+        makeDescriptor("0.2.17", "444444444444"),
+      );
+      await store.addDenylist({
+        appVersion: "0.2.14",
+        failedAt: new Date().toISOString(),
+        stage: "crash-watchdog",
+        reason: "known bad",
+      });
+      await store.beginPending({
+        appVersion: "0.2.17",
+        releaseFile: "releases/0.2.17/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+      await writeFile(
+        path.join(home, "state", "previous.json"),
+        stalePrev,
+        "utf8",
+      );
+      const postCommit = await store.rollbackToPrevious(
+        "0.2.17",
+        "crash-watchdog",
+        "0.2.17 crashed",
+      );
+      expect(postCommit).toBeUndefined();
+      expect(await store.readCurrent()).toBeUndefined();
+      expect(await store.readPrevious()).toBeUndefined();
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("discards corrupt or schema-invalid previous.json during rollback and honors keepPending", async () => {
+    for (const badContent of ["{not-json", JSON.stringify({ schema: 999 })]) {
+      const home = await makeTempDir("linger-rollback-corrupt-prev-");
+      const { store, host } = await startStore(home);
+      try {
+        await store.writeReleaseDescriptor(
+          makeDescriptor("0.2.15", "222222222222"),
+        );
+        await store.beginPending({
+          appVersion: "0.2.15",
+          releaseFile: "releases/0.2.15/release.json",
+          updatedAt: new Date().toISOString(),
+        });
+        await store.commitPending();
+        await writeFile(
+          path.join(home, "state", "previous.json"),
+          badContent,
+          "utf8",
+        );
+        await store.beginPending({
+          appVersion: "0.2.15",
+          releaseFile: "releases/0.2.15/release.json",
+          updatedAt: new Date().toISOString(),
+        });
+        const restored = await store.rollbackToPrevious(
+          "0.2.15",
+          "crash-watchdog",
+          "corrupt previous test",
+          { keepPending: true },
+        );
+        expect(restored).toBeUndefined();
+        expect(await store.readCurrent()).toBeUndefined();
+        expect(existsSync(path.join(home, "state", "current.json"))).toBe(
+          false,
+        );
+        expect(existsSync(path.join(home, "state", "previous.json"))).toBe(
+          false,
+        );
+        expect((await store.readPending())?.appVersion).toBe("0.2.15");
+      } finally {
+        await host.stop("quit");
+      }
+    }
+  });
+
+  it("reconciles a denylisted current.json on startup, refuses a denylisted seed, and clears stale previous on valid seed import", async () => {
+    const makeShellSeed = (appVersion: string) =>
+      JSON.stringify({
+        schema: 1,
+        mode: "shell-baseline",
+        appVersion,
+        channel: "stable",
+        compat: {
+          minShellVersion: "0.2.14",
+          minNativeDepsHash: `sha256:${"a".repeat(64)}`,
+          runnerGatewayProtocol: 1,
+          dbSchemaEpoch: 892,
+          rollbackSafe: true,
+        },
+        infra: {
+          node: "infra/node/v26",
+          nodeDeps: "infra/node-deps/nd-abc123456789",
+        },
+        bundles: {
+          web: { artifactId: "web-1", inputHash: "a".repeat(64) },
+          backend: { artifactId: "backend-1", inputHash: "b".repeat(64) },
+          "node-native-deps": {
+            artifactId: "deps-1",
+            inputHash: "c".repeat(64),
+          },
+        },
+      });
+
+    // Positive control: a non-denylisted seed imports cleanly and clears any stale previous.json.
+    const positiveHome = await makeTempDir("linger-seed-positive-");
+    const positiveSeedDir = await makeTempDir("linger-seed-positive-dir-");
+    await writeFile(
+      path.join(positiveSeedDir, "seed-manifest.json"),
+      makeShellSeed("0.2.15"),
+      "utf8",
+    );
+    await mkdir(path.join(positiveHome, "state"), { recursive: true });
+    await writeFile(
+      path.join(positiveHome, "state", "previous.json"),
+      JSON.stringify({
+        schema: 1,
+        appVersion: "0.2.14",
+        releaseFile: "releases/0.2.14/release.json",
+        updatedAt: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+    const { store: posStore, host: posHost } = await startStore(
+      positiveHome,
+      positiveSeedDir,
+    );
+    try {
+      expect((await posStore.readCurrent())?.appVersion).toBe("0.2.15");
+      expect(await posStore.readPrevious()).toBeUndefined();
+    } finally {
+      await posHost.stop("quit");
+    }
+
+    // Denylisted startup reconciliation + denied seed refusal.
+    const home = await makeTempDir("linger-rollback-restart-");
+    const seedDir = await makeTempDir("linger-rollback-seed-");
+    await writeFile(
+      path.join(seedDir, "seed-manifest.json"),
+      makeShellSeed("0.2.15"),
+      "utf8",
+    );
+
+    const { store, host } = await startStore(home);
+    try {
+      const desc = makeDescriptor("0.2.15", "222222222222");
+      await store.writeReleaseDescriptor(desc);
+      const daemonBin = path.join(
+        home,
+        desc.modules.backend.path,
+        "computer-daemon",
+        "linger-computer-daemon",
+      );
+      await mkdir(path.dirname(daemonBin), { recursive: true });
+      await writeFile(daemonBin, "broken-daemon", "utf8");
+      await store.beginPending({
+        appVersion: "0.2.15",
+        releaseFile: "releases/0.2.15/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+      // Also test that a schema-valid previous.json pointing to a missing descriptor
+      // is NOT promoted when reconciling a denylisted current.json.
+      await writeFile(
+        path.join(home, "state", "previous.json"),
+        JSON.stringify({
+          schema: 1,
+          appVersion: "0.2.14",
+          releaseFile: "releases/0.2.14/release.json",
+          updatedAt: new Date().toISOString(),
+        }),
+        "utf8",
+      );
+      // Simulate crash after addDenylist before current.json removal, with no pending.json.
+      await store.addDenylist({
+        appVersion: "0.2.15",
+        failedAt: new Date().toISOString(),
+        stage: "crash-watchdog",
+        reason: "crashed mid-rollback",
+      });
+    } finally {
+      await host.stop("quit");
+    }
+
+    // Real index.ts boot order: resolveColdStartDaemonLaunch() runs BEFORE
+    // host.start() invokes BundleStore.start(). Even before BundleStore.start()
+    // removes current.json, cold start must fall back to Shell rather than
+    // booting the denylisted V2 daemon.
+    const coldStartBeforeHost = await resolveColdStartDaemonLaunch({
+      home,
+      shellVersion: "0.2.14",
+      shellDaemonPath: "/shell/linger-computer-daemon",
+      shellTeamhubCliDirectory: "/shell/teamhub-cli",
+      resourcesPath: "/shell/resources",
+      isPackaged: true,
+      platform: "linux",
+    });
+    expect(coldStartBeforeHost.source).toBe("shell");
+    expect(coldStartBeforeHost.daemonPath).toBe(
+      "/shell/linger-computer-daemon",
+    );
+
+    // Restart with a seed pointing at the denylisted version: start() must
+    // clear current.json + unusable previous.json and ensureSeeded() must not
+    // re-import 0.2.15.
+    const { store: store2, host: host2 } = await startStore(home, seedDir);
+    try {
+      expect(await store2.readCurrent()).toBeUndefined();
+      expect(await store2.readPrevious()).toBeUndefined();
+      expect(existsSync(path.join(home, "state", "current.json"))).toBe(false);
+    } finally {
+      await host2.stop("quit");
+    }
+
+    // Startup reconciliation promotes a readable, non-denylisted previous.json
+    // and clears previous.json; resolveColdStartDaemonLaunch() before
+    // host.start() resolves that same previous daemon. Also reconciles when
+    // current pointer's label differs from a denylisted referenced descriptor.
+    const promoHome = await makeTempDir("linger-rollback-startup-promote-");
+    const prevDesc = makeDescriptor("0.2.14", "111111111111");
+    const currDesc = makeDescriptor("0.2.15", "222222222222");
+    const prevDaemonBin = path.join(
+      promoHome,
+      prevDesc.modules.backend.path,
+      "computer-daemon",
+      "linger-computer-daemon",
+    );
+    const currDaemonBin = path.join(
+      promoHome,
+      currDesc.modules.backend.path,
+      "computer-daemon",
+      "linger-computer-daemon",
+    );
+    const { store: pStore, host: pHost } = await startStore(promoHome);
+    try {
+      await pStore.writeReleaseDescriptor(prevDesc);
+      await pStore.writeReleaseDescriptor(currDesc);
+      await mkdir(path.dirname(prevDaemonBin), { recursive: true });
+      await writeFile(prevDaemonBin, "good-v1-daemon", "utf8");
+      await mkdir(path.dirname(currDaemonBin), { recursive: true });
+      await writeFile(currDaemonBin, "bad-v2-daemon", "utf8");
+      for (const ver of ["0.2.14", "0.2.15"]) {
+        await pStore.beginPending({
+          appVersion: ver,
+          releaseFile: `releases/${ver}/release.json`,
+          updatedAt: new Date().toISOString(),
+        });
+        await pStore.commitPending();
+      }
+      // Point current.json label at 0.2.99 while its releaseFile points to denylisted 0.2.15.
+      await writeFile(
+        path.join(promoHome, "state", "current.json"),
+        JSON.stringify({
+          schema: 1,
+          appVersion: "0.2.99",
+          releaseFile: "releases/0.2.15/release.json",
+          updatedAt: new Date().toISOString(),
+        }),
+        "utf8",
+      );
+      await pStore.addDenylist({
+        appVersion: "0.2.15",
+        failedAt: new Date().toISOString(),
+        stage: "crash-watchdog",
+        reason: "descriptor version denied",
+      });
+    } finally {
+      await pHost.stop("quit");
+    }
+    const promoColdStart = await resolveColdStartDaemonLaunch({
+      home: promoHome,
+      shellVersion: "0.2.13",
+      shellDaemonPath: "/shell/linger-computer-daemon",
+      shellTeamhubCliDirectory: "/shell/teamhub-cli",
+      resourcesPath: "/shell/resources",
+      isPackaged: true,
+      platform: "linux",
+    });
+    expect(promoColdStart.source).toBe("store");
+    expect(promoColdStart.appVersion).toBe("0.2.14");
+    expect(promoColdStart.daemonPath).toBe(prevDaemonBin);
+
+    const { store: pStore2, host: pHost2 } = await startStore(promoHome);
+    try {
+      expect((await pStore2.readCurrent())?.appVersion).toBe("0.2.14");
+      expect(await pStore2.readPrevious()).toBeUndefined();
+    } finally {
+      await pHost2.stop("quit");
+    }
+
+    // Post-commit rollbackSafe: false invariant: ReleaseOrchestrator keeps
+    // current.json pinned after adding a non-rollbackSafe release to denylist
+    // so pre-migration binaries never run against the migrated DB. Neither
+    // cold-start resolution, startup reconciliation, nor a later pre-commit
+    // failure may downgrade or delete that pinned release.
+    const pinnedHome = await makeTempDir("linger-rollback-unsafe-pin-");
+    const oldSafeDesc = makeDescriptor("0.2.14", "111111111111");
+    const nonRollbackDesc: LocalReleaseDescriptor = {
+      ...makeDescriptor("0.2.15", "222222222222"),
+      compat: {
+        ...makeDescriptor("0.2.15", "222222222222").compat,
+        rollbackSafe: false,
+      },
+    };
+    const pinnedDaemonBin = path.join(
+      pinnedHome,
+      nonRollbackDesc.modules.backend.path,
+      "computer-daemon",
+      "linger-computer-daemon",
+    );
+    const { store: pinStore, host: pinHost } = await startStore(pinnedHome);
+    try {
+      await pinStore.writeReleaseDescriptor(oldSafeDesc);
+      await pinStore.writeReleaseDescriptor(nonRollbackDesc);
+      await mkdir(path.dirname(pinnedDaemonBin), { recursive: true });
+      await writeFile(pinnedDaemonBin, "migrated-v2-daemon", "utf8");
+      for (const ver of ["0.2.14", "0.2.15"]) {
+        await pinStore.beginPending({
+          appVersion: ver,
+          releaseFile: `releases/${ver}/release.json`,
+          updatedAt: new Date().toISOString(),
+        });
+        await pinStore.commitPending();
+      }
+      await pinStore.addDenylist({
+        appVersion: "0.2.15",
+        failedAt: new Date().toISOString(),
+        stage: "crash-watchdog",
+        reason: "non-rollbackSafe post-commit crash",
+      });
+    } finally {
+      await pinHost.stop("quit");
+    }
+
+    const pinnedColdStart = await resolveColdStartDaemonLaunch({
+      home: pinnedHome,
+      shellVersion: "0.2.13",
+      shellDaemonPath: "/shell/linger-computer-daemon",
+      shellTeamhubCliDirectory: "/shell/teamhub-cli",
+      resourcesPath: "/shell/resources",
+      isPackaged: true,
+      platform: "linux",
+    });
+    expect(pinnedColdStart.source).toBe("store");
+    expect(pinnedColdStart.appVersion).toBe("0.2.15");
+    expect(pinnedColdStart.daemonPath).toBe(pinnedDaemonBin);
+
+    const { store: pinStore2, host: pinHost2 } = await startStore(pinnedHome);
+    try {
+      expect((await pinStore2.readCurrent())?.appVersion).toBe("0.2.15");
+      expect((await pinStore2.readPrevious())?.appVersion).toBe("0.2.14");
+
+      // A later pre-commit failure of 0.2.16 must also keep pinned 0.2.15 intact.
+      await pinStore2.writeReleaseDescriptor(
+        makeDescriptor("0.2.16", "333333333333"),
+      );
+      await pinStore2.beginPending({
+        appVersion: "0.2.16",
+        releaseFile: "releases/0.2.16/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      const preCommit = await pinStore2.rollbackToPrevious(
+        "0.2.16",
+        "healthcheck",
+        "0.2.16 probe failed",
+      );
+      expect(preCommit?.appVersion).toBe("0.2.15");
+      expect((await pinStore2.readCurrent())?.appVersion).toBe("0.2.15");
+      expect((await pinStore2.readPrevious())?.appVersion).toBe("0.2.14");
+    } finally {
+      await pinHost2.stop("quit");
+    }
+
+    // Genuine filesystem I/O errors (such as EISDIR) on previous.json or its
+    // descriptor propagate without deleting recoverable rollback pointers.
+    const ioHome = await makeTempDir("linger-rollback-io-err-");
+    const { store: ioStore, host: ioHost } = await startStore(ioHome);
+    try {
+      await ioStore.writeReleaseDescriptor(
+        makeDescriptor("0.2.15", "222222222222"),
+      );
+      await ioStore.beginPending({
+        appVersion: "0.2.15",
+        releaseFile: "releases/0.2.15/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await ioStore.commitPending();
+      await ioStore.beginPending({
+        appVersion: "0.2.15",
+        releaseFile: "releases/0.2.15/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await mkdir(path.join(ioHome, "state", "previous.json"), {
+        recursive: true,
+      });
+      await expect(
+        ioStore.rollbackToPrevious("0.2.15", "crash-watchdog", "io error test"),
+      ).rejects.toThrow(/EISDIR/u);
+      expect(existsSync(path.join(ioHome, "state", "current.json"))).toBe(true);
+      expect(existsSync(path.join(ioHome, "state", "previous.json"))).toBe(
+        true,
+      );
+      expect(existsSync(path.join(ioHome, "state", "pending.json"))).toBe(true);
+
+      // Descriptor read EISDIR must also propagate without deleting pointers.
+      await rm(path.join(ioHome, "state", "previous.json"), {
+        recursive: true,
+        force: true,
+      });
+      await mkdir(path.join(ioHome, "releases", "0.2.14", "release.json"), {
+        recursive: true,
+      });
+      await writeFile(
+        path.join(ioHome, "state", "previous.json"),
+        JSON.stringify({
+          schema: 1,
+          appVersion: "0.2.14",
+          releaseFile: "releases/0.2.14/release.json",
+          updatedAt: new Date().toISOString(),
+        }),
+        "utf8",
+      );
+      await expect(
+        ioStore.rollbackToPrevious(
+          "0.2.15",
+          "crash-watchdog",
+          "descriptor io error test",
+        ),
+      ).rejects.toThrow(/EISDIR/u);
+      expect(existsSync(path.join(ioHome, "state", "current.json"))).toBe(true);
+      expect(existsSync(path.join(ioHome, "state", "previous.json"))).toBe(
+        true,
+      );
+      expect(existsSync(path.join(ioHome, "state", "pending.json"))).toBe(true);
+    } finally {
+      await ioHost.stop("quit");
+    }
+  });
+
+  it("promotes valid previous.json on cold start when current.json is corrupt or its denylisted descriptor is missing/corrupt", async () => {
+    const setupWithPrev = async (prefix: string) => {
+      const home = await makeTempDir(prefix);
+      const prevDesc = makeDescriptor("0.2.14", "111111111111");
+      const currDesc = makeDescriptor("0.2.15", "222222222222");
+      const prevDaemonBin = path.join(
+        home,
+        prevDesc.modules.backend.path,
+        "computer-daemon",
+        "linger-computer-daemon",
+      );
+      const { store, host } = await startStore(home);
+      try {
+        await store.writeReleaseDescriptor(prevDesc);
+        await store.writeReleaseDescriptor(currDesc);
+        await mkdir(path.dirname(prevDaemonBin), { recursive: true });
+        await writeFile(prevDaemonBin, "good-v1-daemon", "utf8");
+        for (const ver of ["0.2.14", "0.2.15"]) {
+          await store.beginPending({
+            appVersion: ver,
+            releaseFile: `releases/${ver}/release.json`,
+            updatedAt: new Date().toISOString(),
+          });
+          await store.commitPending();
+        }
+      } finally {
+        await host.stop("quit");
+      }
+      return { home, prevDaemonBin };
+    };
+
+    const resolveColdStart = (home: string) =>
+      resolveColdStartDaemonLaunch({
+        home,
+        shellVersion: "0.2.13",
+        shellDaemonPath: "/shell/linger-computer-daemon",
+        shellTeamhubCliDirectory: "/shell/teamhub-cli",
+        resourcesPath: "/shell/resources",
+        isPackaged: true,
+        platform: "linux",
+      });
+
+    // Case 1: corrupt current.json falls back to valid previous.json before host.start().
+    for (const badCurrent of ["{not-json", JSON.stringify({ schema: 999 })]) {
+      const { home, prevDaemonBin } = await setupWithPrev(
+        "linger-coldstart-corrupt-curr-",
+      );
+      await writeFile(
+        path.join(home, "state", "current.json"),
+        badCurrent,
+        "utf8",
+      );
+      const coldStart = await resolveColdStart(home);
+      expect(coldStart.source).toBe("store");
+      expect(coldStart.appVersion).toBe("0.2.14");
+      expect(coldStart.daemonPath).toBe(prevDaemonBin);
+
+      const { store, host } = await startStore(home);
+      try {
+        expect((await store.readCurrent())?.appVersion).toBe("0.2.14");
+        expect(await store.readPrevious()).toBeUndefined();
+      } finally {
+        await host.stop("quit");
+      }
+    }
+
+    // Case 2: denylisted current.json with missing or corrupt release.json promotes previous.json.
+    for (const mode of ["missing", "corrupt"] as const) {
+      const { home, prevDaemonBin } = await setupWithPrev(
+        `linger-coldstart-denied-${mode}-desc-`,
+      );
+      const { store: denyStore, host: denyHost } = await startStore(home);
+      try {
+        await denyStore.addDenylist({
+          appVersion: "0.2.15",
+          failedAt: new Date().toISOString(),
+          stage: "crash-watchdog",
+          reason: "denied with unreadable descriptor",
+        });
+      } finally {
+        await denyHost.stop("quit");
+      }
+      const descPath = path.join(home, "releases", "0.2.15", "release.json");
+      if (mode === "missing") {
+        await rm(descPath, { force: true });
+      } else {
+        await writeFile(descPath, "{bad-descriptor", "utf8");
+      }
+      const coldStart = await resolveColdStart(home);
+      expect(coldStart.source).toBe("store");
+      expect(coldStart.appVersion).toBe("0.2.14");
+      expect(coldStart.daemonPath).toBe(prevDaemonBin);
+
+      const { store, host } = await startStore(home);
+      try {
+        expect((await store.readCurrent())?.appVersion).toBe("0.2.14");
+        expect(await store.readPrevious()).toBeUndefined();
+      } finally {
+        await host.stop("quit");
+      }
+    }
+
+    // Negative controls: absent current.json, non-denylisted missing descriptor,
+    // or filesystem I/O error on current.json must stay on Shell fallback.
+    const { home: missingCurrHome } = await setupWithPrev(
+      "linger-coldstart-missing-curr-",
+    );
+    await rm(path.join(missingCurrHome, "state", "current.json"), {
+      force: true,
+    });
+    expect((await resolveColdStart(missingCurrHome)).source).toBe("shell");
+
+    const { home: missingDescHome } = await setupWithPrev(
+      "linger-coldstart-nondenied-missing-desc-",
+    );
+    await rm(path.join(missingDescHome, "releases", "0.2.15", "release.json"), {
+      force: true,
+    });
+    expect((await resolveColdStart(missingDescHome)).source).toBe("shell");
+
+    const { home: ioErrHome } = await setupWithPrev(
+      "linger-coldstart-ioerr-curr-",
+    );
+    await rm(path.join(ioErrHome, "state", "current.json"), { force: true });
+    await mkdir(path.join(ioErrHome, "state", "current.json"), {
+      recursive: true,
+    });
+    expect((await resolveColdStart(ioErrHome)).source).toBe("shell");
   });
 });

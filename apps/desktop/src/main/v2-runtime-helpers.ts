@@ -1,7 +1,9 @@
 import { existsSync, readdirSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import {
+  parseDenylistState,
   parseLocalReleaseDescriptor,
   parseReleasePointer,
   readJsonIfExists,
@@ -12,6 +14,31 @@ import {
 
 import type { HealthProbe } from "./health-watchdog.js";
 import { compareVersions } from "./update-manifest.js";
+
+export type JsonFileReadResult<T> =
+  | { readonly status: "ok"; readonly value: T }
+  | { readonly status: "missing" }
+  | { readonly status: "corrupt"; readonly error: unknown };
+
+export async function readJsonFileOrCorrupt<T>(
+  filePath: string,
+  parse: (raw: unknown) => T,
+): Promise<JsonFileReadResult<T>> {
+  let text: string;
+  try {
+    text = await readFile(filePath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { status: "missing" };
+    }
+    throw error;
+  }
+  try {
+    return { status: "ok", value: parse(JSON.parse(text)) };
+  } catch (error) {
+    return { status: "corrupt", error };
+  }
+}
 
 export interface LocalInstancePorts {
   readonly web: number;
@@ -161,18 +188,94 @@ export async function resolveColdStartDaemonLaunch(
       : "linger-computer-daemon";
 
   try {
-    const pointer = await readJsonIfExists(
+    const denylist = await readJsonIfExists(
+      path.join(options.home, "state", "denylist.json"),
+      parseDenylistState,
+    );
+    const deniedVersions = new Set(
+      (denylist?.entries ?? []).map((entry) => entry.appVersion),
+    );
+
+    const resolveUsablePrevious = async (
+      ...excludedVersions: readonly string[]
+    ): Promise<LocalReleaseDescriptor | undefined> => {
+      const prevPointer = await readJsonIfExists(
+        path.join(options.home, "state", "previous.json"),
+        parseReleasePointer,
+      );
+      if (
+        !prevPointer ||
+        excludedVersions.includes(prevPointer.appVersion) ||
+        deniedVersions.has(prevPointer.appVersion)
+      ) {
+        return undefined;
+      }
+      const prevPath = resolveSafeHomePath(
+        options.home,
+        prevPointer.releaseFile,
+      );
+      const prevRelease = await readJsonIfExists(
+        prevPath,
+        parseLocalReleaseDescriptor,
+      );
+      if (
+        !prevRelease ||
+        prevRelease.appVersion !== prevPointer.appVersion ||
+        deniedVersions.has(prevRelease.appVersion)
+      ) {
+        return undefined;
+      }
+      return prevRelease;
+    };
+
+    const currentRes = await readJsonFileOrCorrupt(
       path.join(options.home, "state", "current.json"),
       parseReleasePointer,
     );
-    if (!pointer) return shellFallback;
+    if (currentRes.status === "missing") return shellFallback;
 
-    const releasePath = resolveSafeHomePath(options.home, pointer.releaseFile);
-    const release = await readJsonIfExists(
-      releasePath,
-      parseLocalReleaseDescriptor,
-    );
-    if (!release) return shellFallback;
+    let release: LocalReleaseDescriptor | undefined;
+    if (currentRes.status === "corrupt") {
+      // Match BundleStore.start(): a corrupt current.json falls back to a valid
+      // non-denylisted previous.json before falling back to Shell.
+      release = await resolveUsablePrevious();
+      if (!release) return shellFallback;
+    } else {
+      const pointer = currentRes.value;
+      const pointerDenied = deniedVersions.has(pointer.appVersion);
+      let releasePath: string | undefined;
+      try {
+        releasePath = resolveSafeHomePath(options.home, pointer.releaseFile);
+      } catch {
+        releasePath = undefined;
+      }
+      const descRes: JsonFileReadResult<LocalReleaseDescriptor> = releasePath
+        ? await readJsonFileOrCorrupt(releasePath, parseLocalReleaseDescriptor)
+        : { status: "corrupt", error: new Error("invalid release path") };
+
+      if (descRes.status !== "ok") {
+        if (!pointerDenied) return shellFallback;
+        release = await resolveUsablePrevious(pointer.appVersion);
+        if (!release) return shellFallback;
+      } else {
+        release = descRes.value;
+        // Match BundleStore.start() reconciliation before host.start() runs: if
+        // current.json names a denylisted release (e.g. crash between addDenylist
+        // and current.json removal), honor rollbackSafe: false pinning; otherwise
+        // resolve from a valid non-denylisted previous.json or fall back to Shell.
+        if (
+          (pointerDenied || deniedVersions.has(release.appVersion)) &&
+          release.compat.rollbackSafe !== false
+        ) {
+          release = await resolveUsablePrevious(
+            pointer.appVersion,
+            release.appVersion,
+          );
+          if (!release) return shellFallback;
+        }
+      }
+    }
+
     if (release.modules.backend.source === "shell") return shellFallback;
     if (
       options.shellVersion &&

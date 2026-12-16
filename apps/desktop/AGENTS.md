@@ -1560,10 +1560,20 @@ building a package.
   content-addressed extraction via `extractArchiveFallback` (streaming zstd+tar
   with path-traversal and symlink/hardlink escape checks) and `renameRetrying`,
   crash-safe pointers (`current.json`, `pending.json`, `previous.json`,
-  `denylist.json`), shell-baseline cold-start seeding (`ensureSeeded`), and
-  reference-counted GC. On startup, `BundleStore.start()` preserves both
-  `state/pending.json` and `state/upgrade-write-fence` whenever a valid pending
-  pointer exists; `ReleaseOrchestrator.recoverInterruptedPending()` runs via
+  `denylist.json`), shell-baseline cold-start seeding (`ensureSeeded`, which
+  never imports a denylisted version), and reference-counted GC. Post-commit
+  rollback (`rollbackToPrevious`) restores a distinct non-denylisted
+  `previous.json` into `current.json` and clears `previous.json`, or removes
+  `current.json` and any unusable/corrupt `previous.json` before clearing
+  `pending.json` so cold start falls back to the Shell baseline instead of
+  booting a denylisted release; stale `previous.json` is also cleared on
+  no-current commits and pre-commit failures. On startup, `BundleStore.start()`
+  preserves both `state/pending.json` and `state/upgrade-write-fence` whenever
+  a valid pending pointer exists (and when no pending pointer exists,
+  reconciles any corrupt or denylisted `rollbackSafe !== false` `current.json`
+  before `ensureSeeded()`, while preserving `rollbackSafe: false` pinning;
+  `resolveColdStartDaemonLaunch()` applies the same corrupt-pointer, denylist,
+  and `rollbackSafe` rules before `host.start()`); `ReleaseOrchestrator.recoverInterruptedPending()` runs via
   `LocalServer.beforeResume` before local services resume to stop fenced
   services, ensure private PostgreSQL is running (`LocalServer.startDatabase()`
   via `--start-database`) without starting application services, run atomic DB

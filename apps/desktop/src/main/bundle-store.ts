@@ -25,6 +25,10 @@ import {
 
 import type { Module, ModuleContext } from "./modules.js";
 import { compareVersions } from "./update-manifest.js";
+import {
+  readJsonFileOrCorrupt,
+  type JsonFileReadResult,
+} from "./v2-runtime-helpers.js";
 
 export interface BundleStoreOptions {
   readonly home: string | (() => string);
@@ -224,6 +228,30 @@ export class BundleStoreModule implements Module {
     }
 
     if (!hasInterruptedPending) {
+      const currentRes = await readJsonFileOrCorrupt(
+        this.#pointerPath("current"),
+        parseReleasePointer,
+      );
+      if (currentRes.status === "corrupt") {
+        ctx.log.warn("bundle_store.discarded_corrupt_current", {
+          error:
+            currentRes.error instanceof Error
+              ? currentRes.error.message
+              : String(currentRes.error),
+        });
+        await this.#reconcileFailedCurrent(undefined);
+      } else if (currentRes.status === "ok") {
+        const failed = await this.#shouldReconcileCurrent(currentRes.value);
+        if (failed) {
+          const restored = await this.#reconcileFailedCurrent(
+            currentRes.value.appVersion,
+          );
+          ctx.log.warn("bundle_store.reconciled_denylisted_current", {
+            failedVersion: currentRes.value.appVersion,
+            restoredVersion: restored?.appVersion ?? null,
+          });
+        }
+      }
       await this.ensureSeeded();
     }
   }
@@ -252,6 +280,13 @@ export class BundleStoreModule implements Module {
     const seed = JSON.parse(
       await readFile(seedManifestPath, "utf8"),
     ) as SeedManifest;
+    if (await this.isDenylisted(seed.appVersion)) {
+      this.#ctx?.log.warn("bundle_store.skipped_denylisted_seed", {
+        appVersion: seed.appVersion,
+        manifestPath: seedManifestPath,
+      });
+      return false;
+    }
     const current = await this.readCurrent();
     if (current && compareVersions(seed.appVersion, current.appVersion) <= 0) {
       return false;
@@ -487,6 +522,7 @@ export class BundleStoreModule implements Module {
       updatedAt: now,
       confirmedAt: now,
     } satisfies ReleasePointer);
+    await removeRetrying(this.#pointerPath("previous"));
     this.#ctx?.log.info("bundle_store.seed_imported", {
       appVersion: seed.appVersion,
       mode: seed.mode ?? "archive",
@@ -583,23 +619,140 @@ export class BundleStoreModule implements Module {
     const existingCurrent = await this.readCurrent();
     if (existingCurrent && existingCurrent.appVersion !== pending.appVersion) {
       await writeJsonAtomic(this.#pointerPath("previous"), existingCurrent);
+    } else if (!existingCurrent) {
+      await removeRetrying(this.#pointerPath("previous"));
     }
     const confirmed: ReleasePointer = {
       ...pending,
       confirmedAt: new Date().toISOString(),
     };
     await writeJsonAtomic(this.#pointerPath("current"), confirmed);
-    await rm(this.#pointerPath("pending"), { force: true });
+    await removeRetrying(this.#pointerPath("pending"));
     return confirmed;
+  }
+
+  async #readDescriptorOrCorrupt(
+    pointer: ReleasePointer,
+  ): Promise<JsonFileReadResult<LocalReleaseDescriptor>> {
+    let absFile: string;
+    try {
+      absFile = resolveSafeHomePath(this.home, pointer.releaseFile);
+    } catch (error) {
+      return { status: "corrupt", error };
+    }
+    return readJsonFileOrCorrupt(absFile, parseLocalReleaseDescriptor);
+  }
+
+  async #shouldReconcileCurrent(
+    current: ReleasePointer,
+    failedVersion?: string,
+  ): Promise<boolean> {
+    const descRes = await this.#readDescriptorOrCorrupt(current);
+    const pointerMatchesFailed =
+      failedVersion !== undefined && current.appVersion === failedVersion;
+    const descMatchesFailed =
+      failedVersion !== undefined &&
+      descRes.status === "ok" &&
+      descRes.value.appVersion === failedVersion;
+    const pointerDenylisted = await this.isDenylisted(current.appVersion);
+    const descDenylisted =
+      descRes.status === "ok" &&
+      (await this.isDenylisted(descRes.value.appVersion));
+    if (
+      !pointerMatchesFailed &&
+      !descMatchesFailed &&
+      !pointerDenylisted &&
+      !descDenylisted
+    ) {
+      return false;
+    }
+    // Preserve post-commit rollbackSafe: false pinning: ReleaseOrchestrator
+    // intentionally keeps current.json pinned after a non-rollbackSafe
+    // crash-watchdog denylist so pre-migration binaries never run against an
+    // irreversibly migrated database.
+    if (
+      descRes.status === "ok" &&
+      descRes.value.compat.rollbackSafe === false &&
+      !pointerMatchesFailed &&
+      !descMatchesFailed
+    ) {
+      this.#ctx?.log.warn("bundle_store.skipped_non_rollback_safe_reconcile", {
+        appVersion: current.appVersion,
+        descriptorVersion: descRes.value.appVersion,
+      });
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Reconciles a failed or corrupt `current.json`: promotes a distinct,
+   * readable, non-denylisted `previous.json` into `current.json` and clears
+   * `previous.json`, or removes both pointers so cold start falls back to the
+   * Shell baseline. Genuine filesystem I/O errors propagate without deleting
+   * recoverable rollback pointers.
+   */
+  async #reconcileFailedCurrent(
+    failedVersion: string | undefined,
+  ): Promise<ReleasePointer | undefined> {
+    const prevRes = await readJsonFileOrCorrupt(
+      this.#pointerPath("previous"),
+      parseReleasePointer,
+    );
+    if (prevRes.status === "corrupt") {
+      this.#ctx?.log.warn("bundle_store.discarded_corrupt_previous", {
+        error:
+          prevRes.error instanceof Error
+            ? prevRes.error.message
+            : String(prevRes.error),
+      });
+    } else if (prevRes.status === "ok") {
+      const previous = prevRes.value;
+      const prevDistinctAndAllowed =
+        previous.appVersion !== failedVersion &&
+        !(await this.isDenylisted(previous.appVersion));
+      if (prevDistinctAndAllowed) {
+        const descRes = await this.#readDescriptorOrCorrupt(previous);
+        if (
+          descRes.status === "ok" &&
+          descRes.value.appVersion === previous.appVersion
+        ) {
+          await writeJsonAtomic(this.#pointerPath("current"), {
+            ...previous,
+            updatedAt: new Date().toISOString(),
+          } satisfies ReleasePointer);
+          await removeRetrying(this.#pointerPath("previous"));
+          return previous;
+        }
+        this.#ctx?.log.warn("bundle_store.discarded_unusable_previous", {
+          appVersion: previous.appVersion,
+          reason: descRes.status === "ok" ? "version_mismatch" : descRes.status,
+        });
+      } else {
+        this.#ctx?.log.warn("bundle_store.discarded_unusable_previous", {
+          appVersion: previous.appVersion,
+          reason: "denylisted_or_failed",
+        });
+      }
+    }
+    await removeRetrying(this.#pointerPath("current"));
+    await removeRetrying(this.#pointerPath("previous"));
+    return undefined;
   }
 
   /**
    * Rolls back a failed release and records it in `denylist.json`.
-   * - If `failedVersion` failed BEFORE commit (`current.json !== failedVersion`),
-   *   `current.json` already points to the last healthy release; only `pending.json`
-   *   is discarded so we never double-downgrade to `previous.json`.
-   * - If `failedVersion` failed AFTER commit (`current.json === failedVersion`,
-   *   e.g. post-commit crash watchdog), restores `previous.json` into `current.json`.
+   * - If `failedVersion` failed BEFORE commit (`current.json` is absent or
+   *   points to another non-denylisted release), `current.json` already names
+   *   the last healthy target (or Shell baseline when absent); stale
+   *   `previous.json` is cleared when `current.json` is absent, and
+   *   `pending.json` is removed last.
+   * - If `failedVersion` failed AFTER commit (or `current.json` is corrupt /
+   *   denylisted), restores a distinct readable non-denylisted `previous.json`
+   *   into `current.json` and clears `previous.json`; otherwise removes
+   *   `current.json` (and any unusable `previous.json`) so subsequent cold
+   *   starts fall back to the Shell baseline instead of relaunching the failed
+   *   release.
    */
   async rollbackToPrevious(
     failedVersion: string,
@@ -618,21 +771,33 @@ export class BundleStoreModule implements Module {
         reason,
       });
     }
+    const currentRes = await readJsonFileOrCorrupt(
+      this.#pointerPath("current"),
+      parseReleasePointer,
+    );
+    let restored: ReleasePointer | undefined;
+    if (currentRes.status === "missing") {
+      await removeRetrying(this.#pointerPath("previous"));
+      restored = undefined;
+    } else if (currentRes.status === "corrupt") {
+      this.#ctx?.log.warn("bundle_store.discarded_corrupt_current", {
+        error:
+          currentRes.error instanceof Error
+            ? currentRes.error.message
+            : String(currentRes.error),
+      });
+      restored = await this.#reconcileFailedCurrent(failedVersion);
+    } else if (
+      await this.#shouldReconcileCurrent(currentRes.value, failedVersion)
+    ) {
+      restored = await this.#reconcileFailedCurrent(failedVersion);
+    } else {
+      restored = currentRes.value;
+    }
     if (!options.keepPending) {
-      await rm(this.#pointerPath("pending"), { force: true });
+      await removeRetrying(this.#pointerPath("pending"));
     }
-    const current = await this.readCurrent();
-    if (current && current.appVersion !== failedVersion) {
-      return current;
-    }
-    const previous = await this.readPrevious();
-    if (previous) {
-      await writeJsonAtomic(this.#pointerPath("current"), {
-        ...previous,
-        updatedAt: new Date().toISOString(),
-      } satisfies ReleasePointer);
-    }
-    return previous;
+    return restored;
   }
 
   async readDenylist(): Promise<DenylistState> {
