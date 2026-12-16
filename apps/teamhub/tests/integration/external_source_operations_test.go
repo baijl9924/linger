@@ -11,6 +11,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/app"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 )
 
@@ -433,4 +434,115 @@ func TestExternalSourceReauthorizationTerminatesOnProviderAuthFailure(t *testing
 	}) {
 		t.Fatalf("waiting connection_auth card status=%q want failed", cardStatus)
 	}
+}
+
+func TestMailConnectionReauthorizationAndDuplicateRecoveryResumeSync(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	databaseURL := newIntegrationDatabase(t)
+	pool, err := pgxpool.New(t.Context(), databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	provider := &fakeGmailProvider{identityEmail: "alice@example.test"}
+	composioFake := newFakeComposio(t)
+	cfg := config.ForTest(func(c *config.Config) {
+		c.DatabaseURL = databaseURL
+		c.SessionTTL = time.Hour
+		c.CookieName = "teamhub_session"
+		c.ArtifactStorageRoot = t.TempDir()
+		c.ArtifactMaxBytes = 2 << 20
+	})
+	composioFake.configure(&cfg)
+	application, err := newTestApp(t.Context(), cfg, skipping(app.SkillInstall), skipping(app.SkillPackageProbe),
+		withComposio(provider), starting(app.JobQueue))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(application.Close)
+	server := httptest.NewServer(application.Handler())
+	registerIntegrationServerCleanup(t, server)
+	env := &testEnv{t: t, databaseURL: databaseURL, pool: pool, server: server}
+	alice := env.login("alice", alicePassword)
+
+	waitMailImportRevision := func(connectionID string, wantRevision int64) {
+		t.Helper()
+		if !waitForExternalSource(func() bool {
+			var ready bool
+			err := pool.QueryRow(t.Context(), `SELECT status='active' AND revision=$2 AND mail_import_status='completed' AND mail_import_revision=$2 AND mail_synced_until IS NOT NULL FROM external_connections WHERE id=$1`, connectionID, wantRevision).Scan(&ready)
+			return err == nil && ready
+		}) {
+			var status, importStatus string
+			var rev, importRev int64
+			_ = pool.QueryRow(t.Context(), `SELECT status,revision,coalesce(mail_import_status,''),coalesce(mail_import_revision,0) FROM external_connections WHERE id=$1`, connectionID).Scan(&status, &rev, &importStatus, &importRev)
+			t.Fatalf("mail import did not catch up to revision %d: status=%s revision=%d mail_import_status=%s mail_import_revision=%d", wantRevision, status, rev, importStatus, importRev)
+		}
+	}
+	expireConnection := func(connectionID string, expectedRevision int64, key string) {
+		t.Helper()
+		var upstream string
+		if err := pool.QueryRow(t.Context(), `SELECT upstream_connection_id FROM external_connections WHERE id=$1`, connectionID).Scan(&upstream); err != nil {
+			t.Fatal(err)
+		}
+		composioFake.setStatus(upstream, composio.ConnectionExpired)
+		status, _, body := env.request(alice, http.MethodPost,
+			"/v0/external-connections/"+connectionID+"/status-checks",
+			map[string]any{"expected_revision": expectedRevision}, key)
+		if status != http.StatusAccepted {
+			t.Fatalf("status check status=%d body=%s", status, body)
+		}
+		if !waitForExternalSource(func() bool {
+			var current string
+			err := pool.QueryRow(t.Context(), `SELECT status FROM external_connections WHERE id=$1`, connectionID).Scan(&current)
+			return err == nil && current == "expired"
+		}) {
+			t.Fatalf("connection %s did not expire", connectionID)
+		}
+	}
+
+	// Connect Gmail and confirm initial mail import completes at revision 1.
+	status, _, body := env.request(alice, http.MethodPost, "/v0/external-connections", map[string]any{"app_key": "gmail"}, "mail-reauth-connect")
+	if status != http.StatusCreated {
+		t.Fatalf("create connection status=%d body=%s", status, body)
+	}
+	var connection struct {
+		ID       string `json:"id"`
+		Revision int64  `json:"revision"`
+	}
+	decode(t, body, &connection)
+	completeAuthorizations(t, env, alice)
+	waitMailImportRevision(connection.ID, 1)
+
+	// Reauthorizing an expired Gmail connection advances revision to 2 and must
+	// enqueue mail import so mail_import_revision catches up and nightly sync resumes.
+	expireConnection(connection.ID, 1, "mail-reauth-expire-1")
+	status, _, body = env.request(alice, http.MethodPost,
+		"/v0/external-connections/"+connection.ID+"/reauthorizations",
+		map[string]any{"expected_revision": 1}, "mail-reauth-start")
+	if status != http.StatusAccepted {
+		t.Fatalf("reauthorization status=%d body=%s", status, body)
+	}
+	completeAuthorizations(t, env, alice)
+	waitMailImportRevision(connection.ID, 2)
+
+	// Verify nightly sync queues the reauthorized connection at revision 2.
+	if _, err := pool.Exec(t.Context(), `UPDATE external_connections SET mail_synced_until=now()-interval '2 days' WHERE id=$1`, connection.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := externalsource.New(pool, provider).EnqueueMailSyncs(t.Context(), time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(t, env, `SELECT count(*) FROM river_job WHERE kind='external.mail_sync' AND args->>'connection_id'=$1 AND (args->>'revision')::bigint=2`, connection.ID); got != 1 {
+		t.Fatalf("nightly mail sync jobs for reauthorized revision 2 = %d, want 1", got)
+	}
+
+	// Reconnecting the same expired mailbox via a new Connect flow recovers the
+	// canonical connection at revision 3 and must also catch up mail_import_revision.
+	expireConnection(connection.ID, 2, "mail-reauth-expire-2")
+	status, _, body = env.request(alice, http.MethodPost, "/v0/external-connections", map[string]any{"app_key": "gmail"}, "mail-reauth-duplicate-recovery")
+	if status != http.StatusCreated {
+		t.Fatalf("duplicate recovery connect status=%d body=%s", status, body)
+	}
+	completeAuthorizations(t, env, alice)
+	waitMailImportRevision(connection.ID, 3)
 }

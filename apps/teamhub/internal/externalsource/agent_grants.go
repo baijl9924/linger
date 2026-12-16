@@ -223,47 +223,68 @@ func (ConnectionAuthorizationSettleArgs) InsertOpts() river.InsertOpts {
 // connectionActivatedTx runs in the transaction that makes a Connection active.
 // On its first activation only the AnotherMe that represents the owner may use
 // it; every other Agent asks with an authorization card. A grant the owner
-// revoked is never restored.
+// revoked is never restored. Mail connections whose snapshot revision lags
+// behind the Connection's revision also queue a mailbox import so reauthorized
+// and recovered connections resume syncing.
 func (s *Service) connectionActivatedTx(ctx context.Context, tx pgx.Tx, accountID, connectionID, previousStatus string) error {
 	if previousStatus == "active" {
 		return nil
 	}
-	if previousStatus == "pending" {
-		var provider string
-		if err := tx.QueryRow(ctx, `SELECT provider FROM external_connections WHERE id=$1 AND account_id=$2`, connectionID, accountID).Scan(&provider); err != nil {
+	var provider, mailImportTenantID string
+	var revision int64
+	var mailImportStale bool
+	if err := tx.QueryRow(ctx, `SELECT provider,revision,coalesce(mail_import_tenant_id,''),mail_import_revision IS DISTINCT FROM revision FROM external_connections WHERE id=$1 AND account_id=$2`, connectionID, accountID).Scan(&provider, &revision, &mailImportTenantID, &mailImportStale); err != nil {
+		return err
+	}
+	if previousStatus == "pending" && s.SupportsAgentTools(provider) {
+		rows, err := tx.Query(ctx, `
+			SELECT registration.actor_id
+			FROM agent_registrations registration
+			JOIN actors owner
+			  ON owner.id=registration.represented_human_actor_id
+			 AND owner.tenant_id=registration.tenant_id
+			 AND owner.account_id=$1
+			 AND owner.kind='human'
+			WHERE registration.agent_type='anotherme'
+			  AND registration.status='active'
+			  AND registration.agent_management_id IS NOT NULL
+			  AND NOT EXISTS(SELECT 1 FROM external_connection_agent_grants grant_row WHERE grant_row.connection_id=$2 AND grant_row.agent_actor_id=registration.actor_id)
+			ORDER BY registration.actor_id`, accountID, connectionID)
+		if err != nil {
 			return err
 		}
-		if s.SupportsAgentTools(provider) {
-			rows, err := tx.Query(ctx, `
-				SELECT registration.actor_id
-				FROM agent_registrations registration
-				JOIN actors owner
-				  ON owner.id=registration.represented_human_actor_id
-				 AND owner.tenant_id=registration.tenant_id
-				 AND owner.account_id=$1
-				 AND owner.kind='human'
-				WHERE registration.agent_type='anotherme'
-				  AND registration.status='active'
-				  AND registration.agent_management_id IS NOT NULL
-				  AND NOT EXISTS(SELECT 1 FROM external_connection_agent_grants grant_row WHERE grant_row.connection_id=$2 AND grant_row.agent_actor_id=registration.actor_id)
-				ORDER BY registration.actor_id`, accountID, connectionID)
-			if err != nil {
+		agents, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		for _, agentActorID := range agents {
+			if _, err = s.setAgentConnectionAccessInTx(ctx, tx, accountID, connectionID, agentActorID, true, "", false); err != nil {
 				return err
 			}
-			agents, err := pgx.CollectRows(rows, pgx.RowTo[string])
-			if err != nil {
+		}
+		if len(agents) > 0 {
+			if err := jobs.InsertTx(ctx, tx, ProfileSetupReminderArgs{ConnectionID: connectionID},
+				&river.InsertOpts{ScheduledAt: time.Now().Add(ProfileSetupReminderDelay)}); err != nil {
 				return err
 			}
-			for _, agentActorID := range agents {
-				if _, err = s.setAgentConnectionAccessInTx(ctx, tx, accountID, connectionID, agentActorID, true, "", false); err != nil {
-					return err
-				}
+		}
+	}
+	if IsMailProvider(provider) && mailImportStale {
+		tenantID := mailImportTenantID
+		if tenantID == "" {
+			var err error
+			tenantID, err = accountSpaceID(ctx, tx, accountID)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
 			}
-			if len(agents) > 0 {
-				if err := jobs.InsertTx(ctx, tx, ProfileSetupReminderArgs{ConnectionID: connectionID},
-					&river.InsertOpts{ScheduledAt: time.Now().Add(ProfileSetupReminderDelay)}); err != nil {
-					return err
-				}
+		}
+		if tenantID != "" {
+			args := MailConnectionArgs{AccountID: accountID, TenantID: tenantID, ConnectionID: connectionID}
+			if revision > 1 {
+				args.Revision = revision
+			}
+			if err := jobs.InsertTx(ctx, tx, args, nil); err != nil {
+				return err
 			}
 		}
 	}

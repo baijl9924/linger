@@ -49,11 +49,16 @@ func (s *Service) SetMailImport(writeWikiSource func(context.Context, MailWikiSo
 	s.mailImported = imported
 }
 
-// MailConnectionArgs starts the mailbox import once a new connection is active.
+// MailConnectionArgs starts the mailbox import once a new or reauthorized
+// connection is active. Revision is omitted for initial pending connects so
+// they remain compatible with jobs created before revision scoping and
+// deduplicate against first activation; later revisions set Revision so a
+// still-completing job from an earlier revision cannot suppress the new one.
 type MailConnectionArgs struct {
 	AccountID    string `json:"account_id"`
 	TenantID     string `json:"tenant_id"`
 	ConnectionID string `json:"connection_id"`
+	Revision     int64  `json:"revision,omitempty"`
 }
 
 func (MailConnectionArgs) Kind() string { return "external.mail_connection" }
@@ -79,6 +84,9 @@ func (w *mailConnectionWorker) Work(ctx context.Context, job *river.Job[MailConn
 		return river.JobSnooze(5 * time.Second)
 	}
 	if connection.Status != "active" {
+		return nil
+	}
+	if a.Revision > 0 && connection.Revision != a.Revision {
 		return nil
 	}
 	return w.service.EnsureMailImport(ctx, a.AccountID, a.TenantID, a.ConnectionID)
