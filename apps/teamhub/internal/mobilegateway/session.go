@@ -332,6 +332,14 @@ func (s *session) emitJSON(ctx context.Context, kind frameType, streamID uint32,
 	return s.emit(ctx, kind, streamID, encoded)
 }
 
+func (s *session) emitUrgentJSON(ctx context.Context, kind frameType, streamID uint32, value any) error {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return s.emitUrgent(ctx, kind, streamID, encoded)
+}
+
 func (s *session) handle(f frame) error {
 	if f.stream == controlStream {
 		if f.kind != frameControl {
@@ -342,7 +350,9 @@ func (s *session) handle(f frame) error {
 			return errMalformedFrame
 		}
 		if message.Type == "ping" {
-			go func() { _ = s.emitControl(controlMessage{Type: "pong"}) }()
+			// Emit inline so a peer that stops reading hits send-queue backpressure
+			// instead of spawning unbounded goroutines.
+			return s.emitControl(controlMessage{Type: "pong"})
 		}
 		return nil
 	}
@@ -350,10 +360,7 @@ func (s *session) handle(f frame) error {
 		if f.kind != frameRequest && f.kind != frameSocket {
 			return nil
 		}
-		go func() {
-			_ = s.emitJSON(s.ctx, frameReset, f.stream, resetPayload{Code: "PAIRING_PENDING"})
-		}()
-		return nil
+		return s.emitUrgentJSON(s.ctx, frameReset, f.stream, resetPayload{Code: "PAIRING_PENDING"})
 	}
 	switch f.kind {
 	case frameRequest, frameSocket:
@@ -435,10 +442,7 @@ func (s *session) open(f frame) error {
 	}
 	if len(s.streams) >= maxOpenStreams {
 		s.mu.Unlock()
-		go func() {
-			_ = s.emitJSON(s.ctx, frameReset, f.stream, controlMessage{Type: "reset", Code: "TOO_MANY_STREAMS"})
-		}()
-		return nil
+		return s.emitUrgentJSON(s.ctx, frameReset, f.stream, resetPayload{Code: "TOO_MANY_STREAMS"})
 	}
 	st := newStream(s, f.stream)
 	s.streams[f.stream] = st

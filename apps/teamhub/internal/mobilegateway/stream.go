@@ -48,7 +48,7 @@ func (st *stream) deliver(kind frameType, payload []byte) error {
 	if st.err != nil || st.inputDone {
 		return nil
 	}
-	if st.queued+len(payload) > streamWindow {
+	if len(st.queue) >= maxStreamQueuedFrames || st.queued+len(payload) > streamWindow {
 		return errFlowControl
 	}
 	st.queue = append(st.queue, inbound{kind: kind, data: append([]byte(nil), payload...)})
@@ -93,6 +93,9 @@ func (st *stream) next() (inbound, error) {
 	item := st.queue[0]
 	st.queue[0] = inbound{}
 	st.queue = st.queue[1:]
+	if len(st.queue) == 0 {
+		st.queue = nil
+	}
 	st.queued -= len(item.data)
 	st.credit += len(item.data)
 	var increment int

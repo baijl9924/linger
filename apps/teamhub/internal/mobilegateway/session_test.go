@@ -171,7 +171,15 @@ func dialPhone(t *testing.T, w *pipeWire, computer []byte, static noise.DHKey, h
 			if err != nil {
 				return
 			}
-			p.frames <- f
+			select {
+			case p.frames <- f:
+			default:
+				select {
+				case p.frames <- f:
+				case <-w.closed:
+					return
+				}
+			}
 		}
 	}()
 	return p
@@ -506,5 +514,89 @@ func TestTakeoverLeaseConnectionChangesWhenPhoneResumes(t *testing.T) {
 	resumed, _ := startSession(t, g, helloPayload{Type: "resume"}, static)
 	if next := read(resumed, 1, "GET", ""); next == "" || next == first {
 		t.Fatal("connection identity reused after resume")
+	}
+}
+
+func TestEmptyDataFramesExceedStreamQueueLimit(t *testing.T) {
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	g := newTestGateway(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-block }),
+		&fakePhones{known: map[string]Phone{}, invites: map[string]bool{"i": true}})
+	phone, phoneEnd := startSession(t, g, helloPayload{Type: "pair", Invite: "i"}, phoneKey(t))
+	head, _ := json.Marshal(requestHead{Method: "POST", Path: "/v0/rooms/r/message-attachment-uploads"})
+	phone.write(frameRequest, 1, head)
+	for range maxStreamQueuedFrames + 5 {
+		encoded, _ := encodeFrame(frameData, 1, nil)
+		ciphertext, _ := phone.send.Encrypt(nil, nil, encoded)
+		if err := phoneEnd.Write(context.Background(), ciphertext); err != nil {
+			break
+		}
+	}
+	select {
+	case <-phoneEnd.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session stayed open after empty frames exceeded stream queue limit")
+	}
+}
+
+func TestPendingPhoneControlFloodAppliesBackpressure(t *testing.T) {
+	g := newTestGateway(t, http.NotFoundHandler(),
+		&fakePhones{known: map[string]Phone{}, invites: map[string]bool{"i": true}, pending: true})
+	phone, phoneEnd := startSession(t, g, helloPayload{Type: "pair", Invite: "i", Name: "Pixel", Platform: "android"}, phoneKey(t))
+	t.Cleanup(func() { phoneEnd.Close(closeNormal, "") })
+
+	ping, _ := json.Marshal(controlMessage{Type: "ping"})
+	backpressured := false
+	for range 900 {
+		encoded, _ := encodeFrame(frameControl, controlStream, ping)
+		ciphertext, _ := phone.send.Encrypt(nil, nil, encoded)
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		err := phoneEnd.Write(ctx, ciphertext)
+		cancel()
+		if errors.Is(err, context.DeadlineExceeded) {
+			backpressured = true
+			break
+		}
+		if err != nil {
+			t.Fatalf("unexpected write error: %v", err)
+		}
+	}
+	if !backpressured {
+		t.Fatal("ping flood on unread socket accepted all frames without backpressure")
+	}
+}
+
+func TestTooManyStreamsResetUsesResetPayload(t *testing.T) {
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	g := newTestGateway(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-block }),
+		&fakePhones{known: map[string]Phone{}, invites: map[string]bool{"i": true}})
+	phone, phoneEnd := startSession(t, g, helloPayload{Type: "pair", Invite: "i"}, phoneKey(t))
+	t.Cleanup(func() { phoneEnd.Close(closeNormal, "") })
+
+	head, _ := json.Marshal(requestHead{Method: "GET", Path: "/v0/me"})
+	for i := range maxOpenStreams {
+		streamID := uint32(2*i + 1)
+		phone.write(frameRequest, streamID, head)
+	}
+	excessStream := uint32(2*maxOpenStreams + 1)
+	phone.write(frameRequest, excessStream, head)
+
+	for {
+		f := phone.next()
+		if f.stream != excessStream {
+			continue
+		}
+		if f.kind != frameReset {
+			t.Fatalf("excess stream frame kind = %v, want frameReset", f.kind)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(f.payload, &payload); err != nil {
+			t.Fatalf("decode reset payload: %v", err)
+		}
+		if payload["code"] != "TOO_MANY_STREAMS" || len(payload) != 1 {
+			t.Fatalf("reset payload = %s, want {\"code\":\"TOO_MANY_STREAMS\"}", f.payload)
+		}
+		return
 	}
 }
