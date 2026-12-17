@@ -1,6 +1,6 @@
 import http from "node:http";
 import { afterEach, expect, test, vi } from "vitest";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -8,6 +8,7 @@ import {
   initializeInstance,
   privateDirectory,
 } from "@linger/local-installation/instance";
+import { JobManager } from "./jobs.js";
 import { startInstallerServer } from "./server.js";
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -274,4 +275,45 @@ test("fails closed with INVALID_REQUEST on a corrupt sibling instance.json while
   });
   expect(jobsResponse.status).toBe(200);
   expect(await jobsResponse.json()).toEqual({ items: [] });
+});
+
+test("close still tears down logins, secret files, lock, and closed promise when jobs.shutdown throws", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "installer-close-finally-"));
+  cleanup.push(() => rm(home, { recursive: true, force: true }));
+  const closeRuntimeLogins = vi.fn();
+  const server = await startInstallerServer({
+    home,
+    sourceRepo: home,
+    dependencies: { closeRuntimeLogins },
+  });
+  const stateDir = path.join(home, "installer");
+  const launchFile = path.join(stateDir, "launch.html");
+  const sessionFile = path.join(stateDir, "session.json");
+  await writeFile(launchFile, "<html>token</html>", { mode: 0o600 });
+
+  const shutdownError = new Error("Simulated job shutdown failure");
+  const spy = vi
+    .spyOn(JobManager.prototype, "shutdown")
+    .mockRejectedValueOnce(shutdownError);
+  try {
+    await expect(server.close()).rejects.toBe(shutdownError);
+  } finally {
+    spy.mockRestore();
+  }
+
+  expect(closeRuntimeLogins).toHaveBeenCalledTimes(1);
+  await expect(access(launchFile)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(access(sessionFile)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(
+    Promise.race([
+      server.closed.then(() => "closed"),
+      new Promise<string>((resolve) =>
+        setTimeout(() => resolve("timeout"), 200),
+      ),
+    ]),
+  ).resolves.toBe("closed");
+
+  // Re-acquiring the installer lock must succeed immediately after failed close.
+  const restarted = await startInstallerServer({ home, sourceRepo: home });
+  cleanup.push(restarted.close);
 });

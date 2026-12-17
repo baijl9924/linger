@@ -149,7 +149,7 @@ export async function startInstallerServer(options: ServerOptions) {
     idleTimer = setTimeout(
       () => {
         if (jobs.busy) touch();
-        else void close();
+        else void close().catch(() => {});
       },
       options.idleTimeoutMs ?? 30 * 60_000,
     );
@@ -221,7 +221,7 @@ export async function startInstallerServer(options: ServerOptions) {
           return;
         }
         json(res, 200, { ok: true });
-        setImmediate(() => void close());
+        setImmediate(() => void close().catch(() => {}));
         return;
       }
       // The desktop's uninstall: closing cancels a running job, which keeps
@@ -233,7 +233,7 @@ export async function startInstallerServer(options: ServerOptions) {
           return;
         }
         json(res, 200, { ok: true });
-        setImmediate(() => void close());
+        setImmediate(() => void close().catch(() => {}));
         return;
       }
       if (url.pathname === "/api/session" && method === "POST") {
@@ -666,7 +666,7 @@ export async function startInstallerServer(options: ServerOptions) {
             return;
           }
           json(res, 200, { ok: true });
-          setImmediate(() => void close());
+          setImmediate(() => void close().catch(() => {}));
           return;
         }
         error(res, 404, "NOT_FOUND", "Action not found.");
@@ -710,15 +710,29 @@ export async function startInstallerServer(options: ServerOptions) {
     closing = true;
     if (idleTimer) clearTimeout(idleTimer);
     server.closeAllConnections();
-    await new Promise<void>((resolve, reject) =>
-      server.close((error) => (error ? reject(error) : resolve())),
-    );
-    await jobs.shutdown();
-    dependencies.closeRuntimeLogins();
-    await rm(path.join(stateDir, "launch.html"), { force: true });
-    await rm(path.join(stateDir, "session.json"), { force: true });
-    lock.close();
-    resolveClosed();
+    try {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      ).catch(() => {});
+      await jobs.shutdown();
+    } finally {
+      try {
+        dependencies.closeRuntimeLogins();
+      } finally {
+        await rm(path.join(stateDir, "launch.html"), { force: true }).catch(
+          () => {},
+        );
+        await rm(path.join(stateDir, "session.json"), { force: true }).catch(
+          () => {},
+        );
+        try {
+          lock.close();
+        } catch {
+          // Lock may already be closed during error teardown.
+        }
+        resolveClosed();
+      }
+    }
   }
   touch();
   return { origin, bootstrapToken: initialToken, close, closed };
