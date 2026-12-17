@@ -53,11 +53,15 @@ export function decodeXmlEntities(value: string): string {
   return value
     .replace(/&#x([0-9a-fA-F]+);/gu, (_match, hex: string) => {
       const code = Number.parseInt(hex, 16);
-      return Number.isSafeInteger(code) ? String.fromCodePoint(code) : "";
+      return Number.isInteger(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
     })
     .replace(/&#([0-9]+);/gu, (_match, decimal: string) => {
       const code = Number(decimal);
-      return Number.isSafeInteger(code) ? String.fromCodePoint(code) : "";
+      return Number.isInteger(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
     })
     .replace(/&nbsp;/giu, " ")
     .replace(/&quot;/gu, '"')
@@ -115,11 +119,15 @@ export async function extractSpreadsheetMarkdown(
   try {
     const XLSX = await import("xlsx");
     const workbook = XLSX.read(source, { type: "array", cellNF: true });
+    let totalCells = 0;
     return workbook.SheetNames.map((name) => {
       const sheet = workbook.Sheets[name]!;
       if (!sheet["!ref"]) return "";
       const range = XLSX.utils.decode_range(sheet["!ref"]);
-      if ((range.e.r - range.s.r + 1) * (range.e.c - range.s.c + 1) > 100_000) {
+      const sheetCells =
+        (range.e.r - range.s.r + 1) * (range.e.c - range.s.c + 1);
+      totalCells += sheetCells;
+      if (totalCells > 100_000) {
         throw new DocumentNormalizationError("DOCUMENT_SOURCE_TOO_LARGE");
       }
       const rows = XLSX.utils.sheet_to_json<string[]>(sheet, {
@@ -129,7 +137,7 @@ export async function extractSpreadsheetMarkdown(
         blankrows: false,
       });
       if (!rows.length) return "";
-      const width = Math.max(...rows.map((row) => row.length));
+      const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
       const lines = rows.map(
         (row) =>
           `| ${Array.from({ length: width }, (_, i) =>
