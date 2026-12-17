@@ -1600,7 +1600,10 @@ function cursorActionSource(
 export class TabOverlay {
   readonly #api: ChromeApi;
   readonly #tabId: number;
-  readonly #worldContextIds = new Set<number>();
+  readonly #worldContextIdsBySession = new Map<
+    string | undefined,
+    Set<number>
+  >();
   #scriptIdentifier: string | undefined;
   #mainFrameId: string | undefined;
   #activeContextId: number | undefined;
@@ -1691,7 +1694,7 @@ export class TabOverlay {
         : undefined;
     if (contextId === undefined) return false;
 
-    this.#worldContextIds.add(contextId);
+    this.#trackWorldContext(undefined, contextId);
     this.#activeContextId = contextId;
     const mounted = await this.#evalOverlayRaw({
       contextId,
@@ -1836,6 +1839,7 @@ export class TabOverlay {
   stopHeartbeat(): void {
     this.#installEpoch += 1;
     this.#screenshotHideDepth = 0;
+    this.#worldContextIdsBySession.clear();
     this.#clearHeartbeatTimer();
   }
 
@@ -1851,7 +1855,7 @@ export class TabOverlay {
     this.#lastCursor = undefined;
     this.#lastObserveAt = 0;
     this.#dialogOpen = false;
-    this.#worldContextIds.clear();
+    this.#worldContextIdsBySession.clear();
     if (identifier) {
       await this.#api.debugger
         .sendCommand(target, "Page.removeScriptToEvaluateOnNewDocument", {
@@ -1874,6 +1878,8 @@ export class TabOverlay {
    * top-frame documents after navigation (ignoring child iframes).
    */
   interceptEvent(method: string, params: unknown, sessionId?: string): boolean {
+    const sessionKey =
+      sessionId !== undefined && sessionId.length > 0 ? sessionId : undefined;
     if (method === "Runtime.executionContextCreated") {
       const context =
         typeof params === "object" && params !== null
@@ -1891,7 +1897,7 @@ export class TabOverlay {
         context?.name === OVERLAY_WORLD_NAME &&
         typeof context.id === "number"
       ) {
-        this.#worldContextIds.add(context.id);
+        this.#trackWorldContext(sessionKey, context.id);
         const frameId =
           typeof context.auxData?.frameId === "string"
             ? context.auxData.frameId
@@ -1899,7 +1905,7 @@ export class TabOverlay {
         // Only adopt top-level main-frame contexts on the primary tab session
         // so dynamically inserted iframes never steal overlay heartbeats.
         if (
-          sessionId === undefined &&
+          sessionKey === undefined &&
           (this.#mainFrameId === undefined ||
             frameId === undefined ||
             frameId === this.#mainFrameId)
@@ -1916,16 +1922,48 @@ export class TabOverlay {
         typeof params === "object" && params !== null
           ? (params as { executionContextId?: unknown }).executionContextId
           : undefined;
-      if (typeof id === "number" && this.#worldContextIds.has(id)) {
-        this.#worldContextIds.delete(id);
-        if (this.#activeContextId === id) {
+      const sessionContexts = this.#worldContextIdsBySession.get(sessionKey);
+      if (typeof id === "number" && sessionContexts?.delete(id)) {
+        if (sessionContexts.size === 0) {
+          this.#worldContextIdsBySession.delete(sessionKey);
+        }
+        if (sessionKey === undefined && this.#activeContextId === id) {
           this.#activeContextId = undefined;
         }
         return true;
       }
       return false;
     }
+    if (method === "Runtime.executionContextsCleared") {
+      this.#worldContextIdsBySession.delete(sessionKey);
+      if (sessionKey === undefined) {
+        this.#activeContextId = undefined;
+      }
+      return false;
+    }
+    if (method === "Target.detachedFromTarget") {
+      const detachedSessionId =
+        typeof params === "object" && params !== null
+          ? (params as { sessionId?: unknown }).sessionId
+          : undefined;
+      if (
+        typeof detachedSessionId === "string" &&
+        detachedSessionId.length > 0
+      ) {
+        this.#worldContextIdsBySession.delete(detachedSessionId);
+      }
+      return false;
+    }
     return false;
+  }
+
+  #trackWorldContext(sessionKey: string | undefined, contextId: number): void {
+    let sessionContexts = this.#worldContextIdsBySession.get(sessionKey);
+    if (sessionContexts === undefined) {
+      sessionContexts = new Set<number>();
+      this.#worldContextIdsBySession.set(sessionKey, sessionContexts);
+    }
+    sessionContexts.add(contextId);
   }
 
   async #moveCursor(

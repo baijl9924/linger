@@ -118,4 +118,240 @@ describe("TabOverlay", () => {
       overlay.stopHeartbeat();
     }
   });
+
+  it("scopes executionContextId tracking per CDP session so OOPIF collisions never swallow events or drop the primary overlay", async () => {
+    const sent: SentEval[] = [];
+    const api = createOverlayApi(async (method, params) => {
+      sent.push({ method, params });
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main-frame" } } };
+      }
+      if (method === "Page.createIsolatedWorld") {
+        return { executionContextId: 2 };
+      }
+      return { ok: true };
+    });
+
+    const overlay = new TabOverlay(api, 20, true);
+    try {
+      await overlay.ensureMounted();
+
+      // An OOPIF target destroys its own Playwright main-world context whose
+      // numeric ID collides with the primary tab's overlay context (2).
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextDestroyed",
+          { executionContextId: 2 },
+          "oopif-session-1",
+        ),
+      ).toBe(false);
+
+      // The primary tab's overlay context must stay active (no remount needed).
+      const beforeAction = sent.length;
+      overlay.setAction("click");
+      expect(sent.slice(beforeAction)).toEqual([
+        expect.objectContaining({
+          method: "Runtime.evaluate",
+          params: expect.objectContaining({ contextId: 2 }),
+        }),
+      ]);
+
+      // An OOPIF creates its own isolated overlay world with ID 3; destroying
+      // the primary tab's Playwright main-world context 3 must NOT be swallowed.
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextCreated",
+          {
+            context: {
+              id: 3,
+              name: "linger-control-overlay",
+              auxData: { frameId: "oopif-frame" },
+            },
+          },
+          "oopif-session-1",
+        ),
+      ).toBe(true);
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextDestroyed",
+          { executionContextId: 3 },
+          undefined,
+        ),
+      ).toBe(false);
+
+      // Destroying the OOPIF's own overlay context 3 IS swallowed, while
+      // leaving the primary tab's active context (2) intact.
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextDestroyed",
+          { executionContextId: 3 },
+          "oopif-session-1",
+        ),
+      ).toBe(true);
+      const afterOopifDestroy = sent.length;
+      overlay.setAction("observe");
+      expect(sent.slice(afterOopifDestroy)).toEqual([
+        expect.objectContaining({
+          method: "Runtime.evaluate",
+          params: expect.objectContaining({ contextId: 2 }),
+        }),
+      ]);
+    } finally {
+      overlay.stopHeartbeat();
+    }
+  });
+
+  it("clears per-session overlay contexts on Runtime.executionContextsCleared and Target.detachedFromTarget without swallowing either event", async () => {
+    const sent: SentEval[] = [];
+    let worldCounter = 0;
+    const api = createOverlayApi(async (method, params) => {
+      sent.push({ method, params });
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main-frame" } } };
+      }
+      if (method === "Page.createIsolatedWorld") {
+        worldCounter += 1;
+        return { executionContextId: 10 + worldCounter };
+      }
+      return { ok: true };
+    });
+
+    const overlay = new TabOverlay(api, 21, true);
+    try {
+      await overlay.ensureMounted(); // contextId = 11 on primary session
+
+      // Register an OOPIF overlay context (id = 5) on a child session.
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextCreated",
+          {
+            context: {
+              id: 5,
+              name: "linger-control-overlay",
+              auxData: { frameId: "oopif-frame" },
+            },
+          },
+          "oopif-session-a",
+        ),
+      ).toBe(true);
+
+      // Clearing contexts on the OOPIF session must forward the event to
+      // Playwright, clear only that session's tracked IDs, and keep the primary
+      // overlay context (11) active.
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextsCleared",
+          {},
+          "oopif-session-a",
+        ),
+      ).toBe(false);
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextDestroyed",
+          { executionContextId: 5 },
+          "oopif-session-a",
+        ),
+      ).toBe(false);
+      const beforePrimaryEval = sent.length;
+      overlay.setAction("key");
+      expect(sent.slice(beforePrimaryEval)).toEqual([
+        expect.objectContaining({
+          method: "Runtime.evaluate",
+          params: expect.objectContaining({ contextId: 11 }),
+        }),
+      ]);
+
+      // Clearing contexts on the primary session must forward the event,
+      // invalidate the stale active context (triggering remount on next use),
+      // and stop swallowing future Playwright contexts that reuse ID 11.
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextsCleared",
+          {},
+          undefined,
+        ),
+      ).toBe(false);
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextDestroyed",
+          { executionContextId: 11 },
+          undefined,
+        ),
+      ).toBe(false);
+      const beforeRemount = sent.length;
+      await overlay.handleMouseEvent("mouseMoved", 40, 50);
+      expect(
+        sent
+          .slice(beforeRemount)
+          .some((cmd) => cmd.method === "Page.createIsolatedWorld"),
+      ).toBe(true);
+
+      // Detaching an OOPIF target clears its tracked overlay contexts without
+      // swallowing Target.detachedFromTarget.
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextCreated",
+          {
+            context: {
+              id: 7,
+              name: "linger-control-overlay",
+              auxData: { frameId: "oopif-frame-b" },
+            },
+          },
+          "oopif-session-b",
+        ),
+      ).toBe(true);
+      expect(
+        overlay.interceptEvent(
+          "Target.detachedFromTarget",
+          { sessionId: "oopif-session-b" },
+          undefined,
+        ),
+      ).toBe(false);
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextDestroyed",
+          { executionContextId: 7 },
+          "oopif-session-b",
+        ),
+      ).toBe(false);
+
+      // Stopping the heartbeat on debugger detach clears tracked context IDs
+      // so a later re-attach never collides with the previous target's IDs,
+      // while uninstall() still unmounts the active overlay context.
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextCreated",
+          {
+            context: {
+              id: 8,
+              name: "linger-control-overlay",
+              auxData: { frameId: "oopif-frame-c" },
+            },
+          },
+          "oopif-session-c",
+        ),
+      ).toBe(true);
+      const beforeUninstall = sent.length;
+      await overlay.uninstall();
+      expect(
+        sent
+          .slice(beforeUninstall)
+          .some(
+            (cmd) =>
+              cmd.method === "Runtime.evaluate" &&
+              cmd.params?.["contextId"] === 12,
+          ),
+      ).toBe(true);
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextDestroyed",
+          { executionContextId: 8 },
+          "oopif-session-c",
+        ),
+      ).toBe(false);
+    } finally {
+      overlay.stopHeartbeat();
+    }
+  });
 });
