@@ -11,6 +11,7 @@ import {
 import {
   RealtimeAdmissionController,
   type RealtimeAdmissionLimits,
+  type RealtimeConnectionAdmission,
 } from "./realtime-admission.js";
 import { DocumentMutationPreflight } from "./realtime-preflight.js";
 import { DocumentOrderingQueue } from "./realtime-ordering.js";
@@ -119,9 +120,15 @@ export function createDocumentRealtimeServer(
   });
   const ordering = new DocumentOrderingQueue();
   const awareness = new DocumentAwarenessPolicy();
-  const awarenessConnections = new Map<string, PendingRealtimeConnection>();
+  const awarenessConnections = new Map<
+    RealtimeConnectionAdmission,
+    PendingRealtimeConnection
+  >();
   const documentConnections = new Map<string, Set<PendingRealtimeConnection>>();
-  const sessionExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const sessionExpiryTimers = new Map<
+    RealtimeConnectionAdmission,
+    ReturnType<typeof setTimeout>
+  >();
   const loadingResidentDocuments = new Map<
     string,
     Y.Doc & {
@@ -219,7 +226,8 @@ export function createDocumentRealtimeServer(
       lease?.release();
     },
     async connected(payload) {
-      payload.context.admission.markEstablished();
+      const admissionLease = payload.context.admission;
+      admissionLease.markEstablished();
       if (
         disconnects.isDisconnected(
           payload.documentName,
@@ -233,7 +241,7 @@ export function createDocumentRealtimeServer(
         return;
       }
       assertActiveConnection(payload.connection, payload.context);
-      awarenessConnections.set(payload.socketId, payload.connection);
+      awarenessConnections.set(admissionLease, payload.connection);
       const connections = documentConnections.get(payload.documentName);
       if (connections === undefined) {
         documentConnections.set(
@@ -252,17 +260,21 @@ export function createDocumentRealtimeServer(
           Math.max(0, expiresAt - Date.now()),
         );
         const expiryTimer = setTimeout(() => {
+          if (!sessionExpiryTimers.has(admissionLease)) {
+            return;
+          }
           if (Date.now() < expiresAt) {
             scheduleExpiry();
             return;
           }
+          sessionExpiryTimers.delete(admissionLease);
           payload.connection.close({
             code: 1000,
             reason: "Document session expired",
           });
         }, delay);
         expiryTimer.unref();
-        sessionExpiryTimers.set(payload.socketId, expiryTimer);
+        sessionExpiryTimers.set(admissionLease, expiryTimer);
       };
       scheduleExpiry();
       const failure = durability.getPermanentFailure(payload.documentName);
@@ -360,7 +372,14 @@ export function createDocumentRealtimeServer(
       }
     },
     async onDisconnect(payload) {
-      const connection = awarenessConnections.get(payload.socketId);
+      const admissionLease = payload.context.admission;
+      const timer = sessionExpiryTimers.get(admissionLease);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        sessionExpiryTimers.delete(admissionLease);
+      }
+      const connection = awarenessConnections.get(admissionLease);
+      awarenessConnections.delete(admissionLease);
       if (connection !== undefined) {
         await connection.waitForPendingMessages();
         preflight.finishRawFrame(connection);
@@ -370,14 +389,8 @@ export function createDocumentRealtimeServer(
         }
         awareness.release(connection);
       }
-      awarenessConnections.delete(payload.socketId);
-      payload.context.admission.release();
+      admissionLease.release();
       payload.context.disconnectMark.release();
-      const timer = sessionExpiryTimers.get(payload.socketId);
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        sessionExpiryTimers.delete(payload.socketId);
-      }
     },
     async beforeUnloadDocument(payload) {
       const pending = [
