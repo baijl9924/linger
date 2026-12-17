@@ -25,6 +25,10 @@ import (
 // relayMaxMessage matches the Relay's per-message limit.
 const relayMaxMessage = 70000
 
+// relaySilenceTimeout bounds how long a Relay control socket or idle spare
+// data socket may go without frames or pings before closing.
+var relaySilenceTimeout = 60 * time.Second
+
 // wsWire adapts a gorilla WebSocket to wire.
 type wsWire struct {
 	conn      *websocket.Conn
@@ -54,6 +58,44 @@ func (w *wsWire) Read(ctx context.Context) ([]byte, error) {
 			return nil, err
 		}
 		if kind == websocket.BinaryMessage {
+			return message, nil
+		}
+	}
+}
+
+func (w *wsWire) readWithSilence(ctx context.Context, silence time.Duration) ([]byte, error) {
+	defaultPing := w.conn.PingHandler()
+	w.conn.SetPingHandler(func(data string) error {
+		_ = w.conn.SetReadDeadline(deadline(silence))
+		if ctx.Err() != nil {
+			_ = w.conn.SetReadDeadline(time.Now())
+			return context.Cause(ctx)
+		}
+		w.writeMu.Lock()
+		err := w.conn.WriteControl(websocket.PongMessage, []byte(data), deadline(5*time.Second))
+		w.writeMu.Unlock()
+		return err
+	})
+	defer w.conn.SetPingHandler(defaultPing)
+	_ = w.conn.SetReadDeadline(deadline(silence))
+	stop := context.AfterFunc(ctx, func() { _ = w.conn.SetReadDeadline(time.Now()) })
+	defer stop()
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	for {
+		kind, message, err := w.conn.ReadMessage()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, context.Cause(ctx)
+			}
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		if kind == websocket.BinaryMessage {
+			_ = w.conn.SetReadDeadline(time.Time{})
 			return message, nil
 		}
 	}
@@ -329,19 +371,21 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 	defer stop()
 	var spareHeld atomic.Bool
 	dataSlots := make(chan struct{}, maxRelayDataSockets)
-	withSlot := func(run func()) {
+	withSlot := func(run func()) bool {
 		select {
 		case dataSlots <- struct{}{}:
 		default:
 			g.logger.Warn("mobile.relay_data_refused", "relay", base, "reason", "too_many_sockets")
-			return
+			return false
 		}
 		go func() {
 			defer func() { <-dataSlots }()
 			run()
 		}()
+		return true
 	}
-	alive := func() { _ = conn.SetReadDeadline(deadline(60 * time.Second)) }
+	silence := relaySilenceTimeout
+	alive := func() { _ = conn.SetReadDeadline(deadline(silence)) }
 	alive()
 	conn.SetPingHandler(func(data string) error {
 		alive()
@@ -389,7 +433,11 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 			if !spareHeld.CompareAndSwap(false, true) {
 				continue
 			}
-			withSlot(func() { g.holdRelaySpare(ctx, base, link.publicOnly, message.Conn, message.Ticket, &spareHeld) })
+			if !withSlot(func() {
+				g.holdRelaySpare(ctx, base, link.publicOnly, message.Conn, message.Ticket, &spareHeld, silence)
+			}) {
+				spareHeld.Store(false)
+			}
 		case "error":
 			return fmt.Errorf("relay refused the host: %s", message.Code)
 		}
@@ -404,16 +452,17 @@ func (g *Gateway) dialRelayData(ctx context.Context, base string, publicOnly boo
 	g.serve(ctx, wire, "relay")
 }
 
-// holdRelaySpare dials a data socket before any phone needs it and waits,
-// without a deadline, for the Relay to splice a phone onto it; the handshake
-// clock starts with the phone's first message. The Relay pings it while idle.
-func (g *Gateway) holdRelaySpare(ctx context.Context, base string, publicOnly bool, connID, ticket string, held *atomic.Bool) {
+// holdRelaySpare dials a data socket before any phone needs it and waits for
+// the Relay to splice a phone onto it; the handshake clock starts with the
+// phone's first message. Relay pings refresh the silence deadline while idle so
+// a half-open socket cannot hold a data slot indefinitely.
+func (g *Gateway) holdRelaySpare(ctx context.Context, base string, publicOnly bool, connID, ticket string, held *atomic.Bool, silence time.Duration) {
 	wire := g.dialRelaySocket(ctx, base, publicOnly, connID, ticket)
 	if wire == nil {
 		held.Store(false)
 		return
 	}
-	first, err := wire.Read(ctx)
+	first, err := wire.readWithSilence(ctx, silence)
 	held.Store(false)
 	if err != nil {
 		wire.Close(websocket.CloseGoingAway, "")
