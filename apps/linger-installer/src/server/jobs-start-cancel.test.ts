@@ -283,3 +283,79 @@ it("shutdown still reports a failed cancellation save for a retained job", async
     await fixture.cleanup();
   }
 });
+
+it("recovers cleanly after a transient snapshot write failure while another job is queued in pending", async () => {
+  const actual =
+    await vi.importActual<typeof import("./storage.js")>("./storage.js");
+  const root = await mkdtemp(path.join(tmpdir(), "installer-pending-cleanup-"));
+  const directory = path.join(root, "jobs");
+  const run = vi.fn<ConstructorParameters<typeof JobManager>[1]>(async () => ({
+    state: "ready",
+    code: 0,
+    message: "Ready",
+  }));
+  const jobs = new JobManager(directory, run);
+  await jobs.load();
+
+  const transientFailure = new Error("Transient disk full");
+  let enteredFirstSnapshot!: () => void;
+  const firstSnapshotBlocked = new Promise<void>(
+    (resolve) => (enteredFirstSnapshot = resolve),
+  );
+  let releaseFirstSnapshot!: () => void;
+  const firstSnapshotGate = new Promise<void>(
+    (resolve) => (releaseFirstSnapshot = resolve),
+  );
+  let secondInputSaved!: () => void;
+  const secondInputDone = new Promise<void>(
+    (resolve) => (secondInputSaved = resolve),
+  );
+  let snapshotAttempts = 0;
+  let inputAttempts = 0;
+
+  vi.mocked(privateWrite).mockImplementation(async (file, value) => {
+    if (file.endsWith(".input.json")) {
+      inputAttempts += 1;
+      await actual.privateWrite(file, value);
+      if (inputAttempts === 2) secondInputSaved();
+      return;
+    }
+    snapshotAttempts += 1;
+    if (snapshotAttempts === 1) {
+      enteredFirstSnapshot();
+      await firstSnapshotGate;
+      throw transientFailure;
+    }
+    await actual.privateWrite(file, value);
+  });
+
+  try {
+    const startA = jobs.start({ instance: "alpha" });
+    const rejectedA = expect(startA).rejects.toBe(transientFailure);
+    await firstSnapshotBlocked;
+
+    // While Job A's snapshot write is active, Job B writes its input and adds
+    // itself to the shared pending persist set.
+    const startB = jobs.start({ instance: "beta" });
+    const rejectedB = expect(startB).rejects.toBe(transientFailure);
+    await secondInputDone;
+    await setImmediate();
+
+    // Failing Job A's snapshot aborts both starts while Job B is still in pending.
+    releaseFirstSnapshot();
+    await rejectedA;
+    await rejectedB;
+
+    // Storage recovers; subsequent starts must not crash on Job B's stale id.
+    vi.mocked(privateWrite).mockImplementation(actual.privateWrite);
+    const recovered = await jobs.start({ instance: "gamma" });
+    await jobs.wait(recovered.id);
+    expect(jobs.get(recovered.id)?.state).toBe("succeeded");
+    expect(run).toHaveBeenCalledTimes(1);
+  } finally {
+    releaseFirstSnapshot();
+    vi.mocked(privateWrite).mockImplementation(actual.privateWrite);
+    await jobs.shutdown().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});

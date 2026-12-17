@@ -211,7 +211,8 @@ export class JobManager {
         while (this.pending.size) {
           const next = this.pending.values().next().value!;
           this.pending.delete(next);
-          const record = this.records.get(next)!;
+          const record = this.records.get(next);
+          if (!record) continue;
           await privateWrite(path.join(this.directory, `${next}.json`), {
             job: structuredClone(record.job),
             events: structuredClone(record.events),
@@ -393,6 +394,9 @@ export class JobManager {
     try {
       await record.starting;
     } catch (error) {
+      this.pending.delete(id);
+      clearTimeout(this.timers.get(id));
+      this.timers.delete(id);
       this.records.delete(id);
       throw error;
     } finally {
