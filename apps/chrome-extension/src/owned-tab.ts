@@ -94,6 +94,8 @@ export class OwnedTab {
   #navGeneration = 0;
   #mouseQueue: Promise<void> = Promise.resolve();
   #pendingScreencast: PendingScreencast | undefined;
+  readonly #attachPromises = new Set<Promise<void>>();
+  #disposePromise: Promise<void> | undefined;
 
   constructor(
     api: ChromeApi,
@@ -144,7 +146,23 @@ export class OwnedTab {
   }
 
   async attach(requiredVersion: string): Promise<void> {
+    if (this.#disposed) {
+      return;
+    }
+    const task = this.#attachImpl(requiredVersion);
+    this.#attachPromises.add(task);
+    try {
+      await task;
+    } finally {
+      this.#attachPromises.delete(task);
+    }
+  }
+
+  async #attachImpl(requiredVersion: string): Promise<void> {
     const current = await this.#api.tabs.get(this.tabId).catch(() => undefined);
+    if (this.#disposed) {
+      return;
+    }
     if (current && !isDebuggableTab(current)) {
       throw new Error(
         `Refusing to attach debugger to restricted URL: ${current.pendingUrl ?? current.url ?? "unknown"}`,
@@ -178,9 +196,13 @@ export class OwnedTab {
     this.#setAttached(true);
     await this.#overlay.install();
     if (this.#disposed) {
-      await this.#overlay.uninstall();
-      this.#setAttached(false);
-      await this.#detachDebugger();
+      if (this.#attached) {
+        await this.#overlay.uninstall();
+        this.#setAttached(false);
+      }
+      if (this.#debuggerAttached) {
+        await this.#detachDebugger();
+      }
     }
   }
 
@@ -291,6 +313,14 @@ export class OwnedTab {
     this.#navGeneration += 1;
     this.#mouseButtonDown = false;
     this.#cancelPendingScreencast();
+    this.#disposePromise ??= this.#disposeImpl();
+    await this.#disposePromise;
+  }
+
+  async #disposeImpl(): Promise<void> {
+    if (this.#attachPromises.size > 0) {
+      await Promise.allSettled([...this.#attachPromises]);
+    }
     if (!this.#attached && !this.#debuggerAttached) {
       this.#setDialogOpen(false);
       return;
@@ -300,7 +330,9 @@ export class OwnedTab {
     }
     this.#setDialogOpen(false);
     this.#setAttached(false);
-    await this.#detachDebugger();
+    if (this.#debuggerAttached) {
+      await this.#detachDebugger();
+    }
   }
 
   didNavigate(tab: ChromeTab): void {

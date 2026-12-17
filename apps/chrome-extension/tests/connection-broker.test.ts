@@ -2179,4 +2179,156 @@ describe("ConnectionBroker", () => {
     });
     broker.disconnectAll("cleanup");
   });
+
+  it("skips chrome.debugger.attach when disposed during pre-attach tabs.get and holds disposing state", async () => {
+    const fake = createFakeChrome();
+    let releaseTabsGet!: () => void;
+    let tabsGetEntered!: () => void;
+    let blockTabsGet = false;
+    const tabsGetStarted = new Promise<void>((resolve) => {
+      tabsGetEntered = resolve;
+    });
+    const origTabsGet = fake.api.tabs.get;
+    fake.api.tabs.get = async (tabId) => {
+      if (blockTabsGet) {
+        blockTabsGet = false;
+        tabsGetEntered();
+        await new Promise<void>((resolve) => {
+          releaseTabsGet = resolve;
+        });
+      }
+      return await origTabsGet(tabId);
+    };
+    const attachSpy = vi.spyOn(fake.api.debugger, "attach");
+
+    const listeners = new ChromeListeners();
+    const registry = new TabRegistry(fake.api, listeners);
+    const groups = new TabGroupManager(fake.api, registry, listeners);
+    await Promise.all([registry.ready, groups.ready]);
+    const channels: FakeChannel[] = [];
+    const broker = new ConnectionBroker(
+      fake.api,
+      registry,
+      groups,
+      listeners,
+      async () => {
+        const ch = new FakeChannel();
+        channels.push(ch);
+        return ch;
+      },
+    );
+
+    await broker.connectDirect("ws://127.0.0.1:41073/extension/pre-attach-1", {
+      grantId: "grant-pre-attach",
+      clientName: "PreAttach 1",
+      background: true,
+    });
+    const tab1Id = broker.status()[0]!.tabIds[0]!;
+    await vi.waitFor(() => {
+      expect(fake.tabs.get(tab1Id)?.groupId).toBeGreaterThan(0);
+    });
+
+    blockTabsGet = true;
+    const attachPromise = channels[0]!.onCommand!("chrome.debugger.attach", [
+      { tabId: tab1Id },
+      "1.3",
+    ]);
+    await tabsGetStarted;
+
+    // Closing the session while attach() is awaiting tabs.get must keep the
+    // tab marked disposing until attach() finishes unwinding.
+    channels[0]!.close();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(registry.isDisposing(tab1Id)).toBe(true);
+
+    releaseTabsGet();
+    await attachPromise;
+    await vi.waitFor(() => {
+      expect(registry.isDisposing(tab1Id)).toBe(false);
+    });
+    expect(attachSpy).not.toHaveBeenCalled();
+    expect(fake.attachedTabs.has(tab1Id)).toBe(false);
+    broker.disconnectAll("cleanup");
+  });
+
+  it("holds disposing state until an in-flight debugger.attach rolls back so another session cannot reclaim the tab early", async () => {
+    const fake = createFakeChrome();
+    let releaseAttach!: () => void;
+    let attachEntered!: () => void;
+    let blockFirstAttach = true;
+    const attachStarted = new Promise<void>((resolve) => {
+      attachEntered = resolve;
+    });
+    const origAttach = fake.api.debugger.attach;
+    fake.api.debugger.attach = async (target, version) => {
+      if (blockFirstAttach) {
+        blockFirstAttach = false;
+        attachEntered();
+        await new Promise<void>((resolve) => {
+          releaseAttach = resolve;
+        });
+      }
+      await origAttach(target, version);
+    };
+
+    const listeners = new ChromeListeners();
+    const registry = new TabRegistry(fake.api, listeners);
+    const groups = new TabGroupManager(fake.api, registry, listeners);
+    await Promise.all([registry.ready, groups.ready]);
+    const channels: FakeChannel[] = [];
+    const broker = new ConnectionBroker(
+      fake.api,
+      registry,
+      groups,
+      listeners,
+      async () => {
+        const ch = new FakeChannel();
+        channels.push(ch);
+        return ch;
+      },
+    );
+
+    await broker.connectDirect("ws://127.0.0.1:41074/extension/mid-attach-1", {
+      grantId: "grant-mid-attach",
+      clientName: "MidAttach 1",
+      background: true,
+    });
+    const tab1Id = broker.status()[0]!.tabIds[0]!;
+    await vi.waitFor(() => {
+      expect(fake.tabs.get(tab1Id)?.groupId).toBeGreaterThan(0);
+    });
+    fake.tabs.set(tab1Id, {
+      ...fake.tabs.get(tab1Id)!,
+      url: "https://example.com/mid-attach",
+    });
+
+    const attachPromise = channels[0]!.onCommand!("chrome.debugger.attach", [
+      { tabId: tab1Id },
+      "1.3",
+    ]);
+    await attachStarted;
+
+    // Close Session 1 while chrome.debugger.attach is still pending.
+    channels[0]!.close();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(registry.isDisposing(tab1Id)).toBe(true);
+
+    // A concurrent session for the same grant must not reclaim tab1Id while
+    // Session 1's attach is still unwinding.
+    await broker.connectDirect("ws://127.0.0.1:41075/extension/mid-attach-2", {
+      grantId: "grant-mid-attach",
+      clientName: "MidAttach 2",
+      background: true,
+    });
+    const tab2Id = broker.status()[0]!.tabIds[0]!;
+    expect(tab2Id).not.toBe(tab1Id);
+
+    releaseAttach();
+    await attachPromise;
+    await vi.waitFor(() => {
+      expect(registry.isDisposing(tab1Id)).toBe(false);
+    });
+    expect(fake.attachedTabs.has(tab1Id)).toBe(false);
+    broker.disconnectAll("cleanup");
+  });
 });
