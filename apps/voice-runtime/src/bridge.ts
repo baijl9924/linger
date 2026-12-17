@@ -239,6 +239,11 @@ export class VoiceBridge {
         socket.close(errorClose, "session mismatch");
         return;
       }
+      if (session && grant.generation < session.generation) {
+        sendError(socket, "CREDENTIAL_INVALID");
+        socket.close(errorClose, "stale generation");
+        return;
+      }
       if (session && start.resumeFrom === undefined) {
         // A start without resume_from begins again: the phone holds nothing
         // the old session still has to play.
@@ -337,6 +342,8 @@ class BridgeSession {
   #played = -1;
   /** What #played was before the last chunk, which may still be queued. */
   #playedBefore = -1;
+  /** Monotonic counter identifying each LiveKit Room connection attempt. */
+  #connectionId = 0;
   /** The Room the play loop captures into, read for its queued audio. */
   #playing?: BridgeMedia;
   #acked = -1;
@@ -362,7 +369,18 @@ class BridgeSession {
     this.#bridge = input.bridge;
     this.#limits = input.limits;
     this.#removed = input.removed;
-    void this.#play();
+    void this.#play().catch((error: unknown) => {
+      if (this.#closed) return;
+      this.#bridge.logger.log("error", "voice_bridge.play_failed", {
+        voice_session_id: this.id,
+        error,
+      });
+      void this.close("ROOM_CLOSED");
+    });
+  }
+
+  get generation() {
+    return this.#generation;
   }
 
   attach(phone: PhoneSocket, credential: string, grant: Grant) {
@@ -380,24 +398,39 @@ class BridgeSession {
       socket.close(errorClose, "session closed");
       return;
     }
+    if (this.#media && grant.generation < this.#generation) {
+      sendError(socket, "CREDENTIAL_INVALID");
+      socket.close(errorClose, "stale generation");
+      return;
+    }
     if (!this.#media || grant.generation !== this.#generation) {
       // A new grant names a new publisher generation, which TeamHub's
       // readiness tracks; only a Room joined with it can satisfy it.
       // The old Room leaves first: the same identity joining again would
       // otherwise remove the new participant's predecessor mid-handover.
       const previous = this.#media;
+      const connectionId = ++this.#connectionId;
+      this.#generation = grant.generation;
+      this.credential = credential;
+      this.#playing = undefined;
       this.#media = (async () => {
         const old = await previous?.catch(() => undefined);
         await old?.close().catch(() => undefined);
-        return this.#connect(credential);
+        if (this.#closed) throw new Error("session closed");
+        return this.#connect(credential, connectionId);
       })();
-      this.#generation = grant.generation;
-      this.credential = credential;
     }
     let media: BridgeMedia;
     try {
       media = await this.#media;
     } catch (error) {
+      if (this.#closed) {
+        if (socket.readyState === WebSocket.OPEN) {
+          sendError(socket, "ROOM_CLOSED");
+          socket.close(errorClose, "session closed");
+        }
+        return;
+      }
       await this.close();
       throw error;
     }
@@ -442,7 +475,7 @@ class BridgeSession {
     });
   }
 
-  #connect(credential: string) {
+  #connect(credential: string, connectionId: number) {
     return this.#bridge.connect({
       url: this.#bridge.livekitUrl,
       credential,
@@ -450,6 +483,7 @@ class BridgeSession {
       purpose: this.purpose,
       handlers: {
         replyAudio: (pcm) => {
+          if (this.#closed || connectionId !== this.#connectionId) return;
           const socket = this.#phone?.socket;
           if (
             socket?.readyState !== WebSocket.OPEN ||
@@ -465,11 +499,13 @@ class BridgeSession {
           );
         },
         liveEvent: (payload) => {
+          if (this.#closed || connectionId !== this.#connectionId) return;
           const socket = this.#phone?.socket;
           if (socket?.readyState === WebSocket.OPEN)
             send(socket, { type: "live", payload });
         },
         disconnected: () => {
+          if (this.#closed || connectionId !== this.#connectionId) return;
           this.#bridge.logger.log("info", "voice_bridge.room_closed", {
             voice_session_id: this.id,
           });
@@ -643,7 +679,18 @@ class BridgeSession {
         } catch (error) {
           // A replaced Room may refuse the last frame; the next one goes to
           // the new Room.
-          if (this.#closed || (await this.#media) !== media) continue;
+          if (this.#closed) return;
+          let current: BridgeMedia | undefined;
+          try {
+            current = await this.#media;
+          } catch {
+            return;
+          }
+          if (this.#closed) return;
+          if (current !== media) {
+            this.#playing = current;
+            continue;
+          }
           this.#bridge.logger.log("error", "voice_bridge.capture_failed", {
             voice_session_id: this.id,
             error,

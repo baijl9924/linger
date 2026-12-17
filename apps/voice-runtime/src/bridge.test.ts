@@ -583,4 +583,364 @@ describe("Voice Bridge", () => {
     expect(test.media.every((entry) => entry.closed)).toBe(true);
     expect(test.server.bridge.sessionCount).toBe(0);
   });
+
+  it("does not emit an unhandled rejection when a replacement generation connect fails during capture", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const test = await bridge();
+      const first = await test.open("phone_1");
+      first.start({
+        voice_session_id: id,
+        credential: grant(id, 1),
+        purpose: "chat_dictation",
+      });
+      await first.text("published");
+
+      const firstMedia = test.media[0]!;
+      let failCapture!: (error: Error) => void;
+      let captureStarted!: () => void;
+      const enteredCapture = new Promise<void>((resolve) => {
+        captureStarted = resolve;
+      });
+      firstMedia.capture = () => {
+        captureStarted();
+        return new Promise<void>((_resolve, reject) => {
+          failCapture = reject;
+        });
+      };
+      let releaseSecondConnect!: () => void;
+      const secondConnectGate = new Promise<void>((resolve) => {
+        releaseSecondConnect = resolve;
+      });
+      const origClose = firstMedia.close.bind(firstMedia);
+      firstMedia.close = async () => {
+        failCapture(new Error("old room closed"));
+        await origClose();
+      };
+
+      // Reject gen-2 connect only after firstMedia.capture has entered the
+      // catch block and is awaiting this.#media.
+      test.connect.mockImplementationOnce(async () => {
+        await secondConnectGate;
+        throw new Error("livekit down");
+      });
+
+      first.socket.send(frame(1, 480));
+      await enteredCapture;
+
+      const second = await test.open("phone_1");
+      second.start({
+        voice_session_id: id,
+        credential: grant(id, 2),
+        purpose: "chat_dictation",
+        resume_from: 0,
+      });
+
+      await vi.waitFor(() => expect(firstMedia.closed).toBe(true));
+      releaseSecondConnect();
+
+      await vi.waitFor(() =>
+        expect((second.texts.find((m) => m.type === "error") ?? {}).code).toBe(
+          "CONNECT_FAILED",
+        ),
+      );
+      await vi.waitFor(() => expect(test.server.bridge.sessionCount).toBe(0));
+      await vi.waitFor(() => expect(first.closed()).toBeDefined());
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("does not emit an unhandled rejection when a replacement generation connect fails between slices", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const test = await bridge();
+      const first = await test.open("phone_1");
+      first.start({
+        voice_session_id: id,
+        credential: grant(id, 1),
+        purpose: "chat_dictation",
+      });
+      await first.text("published");
+
+      const firstMedia = test.media[0]!;
+      let releaseSecondSlice!: () => void;
+      let firstSliceDone!: () => void;
+      const sliceOneCaptured = new Promise<void>((resolve) => {
+        firstSliceDone = resolve;
+      });
+      let calls = 0;
+      const origCapture = firstMedia.capture.bind(firstMedia);
+      firstMedia.capture = async (samples) => {
+        calls += 1;
+        await origCapture(samples);
+        if (calls === 1) {
+          firstSliceDone();
+          await new Promise<void>((resolve) => {
+            releaseSecondSlice = resolve;
+          });
+        }
+      };
+
+      test.connect.mockImplementationOnce(async () => {
+        throw new Error("livekit down mid-frame");
+      });
+
+      // Multi-slice 100 ms frame (5 x 20 ms slices); slice 1 succeeds, then
+      // gen-2 connect rejects before slice 2 awaits this.#media.
+      first.socket.send(frame(1));
+      await sliceOneCaptured;
+
+      const second = await test.open("phone_1");
+      second.start({
+        voice_session_id: id,
+        credential: grant(id, 2),
+        purpose: "chat_dictation",
+        resume_from: 0,
+      });
+
+      await vi.waitFor(() =>
+        expect((second.texts.find((m) => m.type === "error") ?? {}).code).toBe(
+          "CONNECT_FAILED",
+        ),
+      );
+      releaseSecondSlice();
+      await vi.waitFor(() => expect(test.server.bridge.sessionCount).toBe(0));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("ignores stale room disconnect and downlink traffic during close, connect, and after handover", async () => {
+    const test = await bridge();
+    const first = await test.open("phone_1");
+    first.start({
+      voice_session_id: id,
+      credential: grant(id, 1, { purpose: "chat_live" }),
+      purpose: "chat_live",
+    });
+    await first.text("published");
+
+    const firstMedia = test.media[0]!;
+    const origClose = firstMedia.close.bind(firstMedia);
+    firstMedia.close = async () => {
+      // Simulate RoomEvent.Disconnected firing synchronously during old.close().
+      firstMedia.handlers.disconnected();
+      firstMedia.handlers.liveEvent({ stale: "closing" });
+      await origClose();
+    };
+    let releaseSecondConnect!: () => void;
+    const secondConnectStarted = new Promise<void>((resolve) => {
+      test.connect.mockImplementationOnce(async (input) => {
+        resolve();
+        await new Promise<void>((done) => {
+          releaseSecondConnect = done;
+        });
+        const created = new FakeMedia(input.handlers, input, test.media.length);
+        test.media.push(created);
+        return created;
+      });
+    });
+
+    const second = await test.open("phone_1");
+    second.start({
+      voice_session_id: id,
+      credential: grant(id, 2, { purpose: "chat_live" }),
+      purpose: "chat_live",
+      resume_from: 0,
+    });
+    await secondConnectStarted;
+
+    // While gen-2 connect is pending (this.#phone is still first), stale gen-1
+    // callbacks must neither kill the session nor leak downlink traffic to first.
+    firstMedia.handlers.disconnected();
+    firstMedia.handlers.liveEvent({ stale: "pending" });
+    firstMedia.handlers.replyAudio(new Int16Array([1, 2, 3]));
+    releaseSecondConnect();
+
+    const published = await second.text("published");
+    expect(published.generation).toBe(2);
+    await vi.waitFor(() => expect(first.closed()?.code).toBe(4001));
+    expect(second.closed()).toBeUndefined();
+    expect(first.texts.some((m) => m.type === "live")).toBe(false);
+    expect(first.binaries).toHaveLength(0);
+
+    // After gen 2 is published (this.#phone is second), delayed gen-1 callbacks
+    // must still be ignored without closing or leaking into second, while gen-2
+    // callbacks deliver normally.
+    firstMedia.handlers.disconnected();
+    firstMedia.handlers.liveEvent({ stale: "published" });
+    firstMedia.handlers.replyAudio(new Int16Array([4, 5, 6]));
+
+    const secondMedia = test.media[1]!;
+    secondMedia.handlers.liveEvent({ live: "gen2" });
+    secondMedia.handlers.replyAudio(new Int16Array([7, 8]));
+
+    const liveMsg = await second.text("live");
+    expect(liveMsg.payload).toEqual({ live: "gen2" });
+    await vi.waitFor(() => expect(second.binaries).toHaveLength(1));
+    expect(
+      second.texts.filter((m) => m.type === "live").map((m) => m.payload),
+    ).toEqual([{ live: "gen2" }]);
+
+    second.socket.send(frame(1, 480));
+    await vi.waitFor(() => expect(secondMedia.sequences()).toEqual([1]));
+    expect(second.closed()).toBeUndefined();
+    expect(test.server.bridge.sessionCount).toBe(1);
+
+    // Active gen-2 disconnect still tears down the session cleanly.
+    secondMedia.handlers.disconnected();
+    expect((await second.text("error")).code).toBe("ROOM_CLOSED");
+    await vi.waitFor(() => expect(test.server.bridge.sessionCount).toBe(0));
+  });
+
+  it("rejects out-of-order lower-generation grants with or without resume_from", async () => {
+    const test = await bridge();
+    const first = await test.open("phone_1");
+    first.start({
+      voice_session_id: id,
+      credential: grant(id, 1, { purpose: "chat_live" }),
+      purpose: "chat_live",
+    });
+    await first.text("published");
+
+    const second = await test.open("phone_1");
+    second.start({
+      voice_session_id: id,
+      credential: grant(id, 2, { purpose: "chat_live" }),
+      purpose: "chat_live",
+      resume_from: 0,
+    });
+    expect((await second.text("published")).generation).toBe(2);
+
+    const staleResume = await test.open("phone_1");
+    staleResume.start({
+      voice_session_id: id,
+      credential: grant(id, 1, { purpose: "chat_live" }),
+      purpose: "chat_live",
+      resume_from: 0,
+    });
+    expect((await staleResume.text("error")).code).toBe("CREDENTIAL_INVALID");
+    await vi.waitFor(() => expect(staleResume.closed()).toBeDefined());
+
+    const staleFresh = await test.open("phone_1");
+    staleFresh.start({
+      voice_session_id: id,
+      credential: grant(id, 1, { purpose: "chat_live" }),
+      purpose: "chat_live",
+    });
+    expect((await staleFresh.text("error")).code).toBe("CREDENTIAL_INVALID");
+    await vi.waitFor(() => expect(staleFresh.closed()).toBeDefined());
+
+    // Live gen-2 session stays healthy and no extra LiveKit dial occurred.
+    expect(test.connect).toHaveBeenCalledTimes(2);
+    test.media[0]!.handlers.disconnected();
+    expect(second.closed()).toBeUndefined();
+    expect(test.media[1]!.closed).toBe(false);
+    second.socket.send(frame(1, 480));
+    await vi.waitFor(() => expect(test.media[1]!.sequences()).toEqual([1]));
+  });
+
+  it("returns ROOM_CLOSED without dialing LiveKit if the session closes while replacing an old room", async () => {
+    const test = await bridge();
+    const first = await test.open("phone_1");
+    first.start({
+      voice_session_id: id,
+      credential: grant(id, 1),
+      purpose: "chat_dictation",
+    });
+    await first.text("published");
+
+    const firstMedia = test.media[0]!;
+    let releaseClose!: () => void;
+    const closeStarted = new Promise<void>((resolve) => {
+      const origClose = firstMedia.close.bind(firstMedia);
+      firstMedia.close = async () => {
+        resolve();
+        await new Promise<void>((done) => {
+          releaseClose = done;
+        });
+        await origClose();
+      };
+    });
+
+    const second = await test.open("phone_1");
+    second.start({
+      voice_session_id: id,
+      credential: grant(id, 2),
+      purpose: "chat_dictation",
+      resume_from: 0,
+    });
+    await closeStarted;
+
+    // Active phone stops the session while old.close() is still pending.
+    first.socket.send(JSON.stringify({ type: "stop" }));
+    await vi.waitFor(() => expect(first.closed()).toBeDefined());
+    releaseClose();
+
+    expect((await second.text("error")).code).toBe("ROOM_CLOSED");
+    await vi.waitFor(() => expect(second.closed()).toBeDefined());
+    await vi.waitFor(() => expect(test.server.bridge.sessionCount).toBe(0));
+    expect(test.connect).toHaveBeenCalledTimes(1);
+    expect(
+      test.logged.some(
+        (entry) =>
+          Array.isArray(entry) && entry[1] === "voice_bridge.start_failed",
+      ),
+    ).toBe(false);
+  });
+
+  it("closes newly connected media and returns ROOM_CLOSED if the session stops during replacement connect", async () => {
+    const test = await bridge();
+    const first = await test.open("phone_1");
+    first.start({
+      voice_session_id: id,
+      credential: grant(id, 1),
+      purpose: "chat_dictation",
+    });
+    await first.text("published");
+
+    let releaseSecondConnect!: () => void;
+    const secondConnectStarted = new Promise<void>((resolve) => {
+      test.connect.mockImplementationOnce(async (input) => {
+        resolve();
+        await new Promise<void>((done) => {
+          releaseSecondConnect = done;
+        });
+        const created = new FakeMedia(input.handlers, input, test.media.length);
+        test.media.push(created);
+        return created;
+      });
+    });
+
+    const second = await test.open("phone_1");
+    second.start({
+      voice_session_id: id,
+      credential: grant(id, 2),
+      purpose: "chat_dictation",
+      resume_from: 0,
+    });
+    await secondConnectStarted;
+
+    first.socket.send(JSON.stringify({ type: "stop" }));
+    await vi.waitFor(() => expect(first.closed()).toBeDefined());
+    releaseSecondConnect();
+
+    expect((await second.text("error")).code).toBe("ROOM_CLOSED");
+    await vi.waitFor(() => expect(second.closed()).toBeDefined());
+    await vi.waitFor(() => expect(test.media[1]!.closed).toBe(true));
+    await vi.waitFor(() => expect(test.server.bridge.sessionCount).toBe(0));
+  });
 });
