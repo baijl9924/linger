@@ -98,17 +98,7 @@ export class DocumentMutationPreflight {
     }
     this.#leases.set(input.connection, lease);
     try {
-      if (
-        !input.context.canWrite ||
-        input.context.sessionExpiresAt <= Date.now() ||
-        this.#disconnects.isDisconnected(
-          input.documentId,
-          input.context.actorId,
-          input.context.disconnectMark,
-        )
-      ) {
-        throw new RuntimeConnectionError("Document mutation is not authorized");
-      }
+      this.#assertAuthorized(input.documentId, input.context);
       const liveState = Y.encodeStateAsUpdate(input.document);
       const candidate = cloneAndApply(liveState, input.update);
       let inspection: RoomDocumentStateInspection;
@@ -162,6 +152,14 @@ export class DocumentMutationPreflight {
             "Document mutation references are unavailable",
           );
         }
+        // Re-check authorization and durability after the database round trip
+        // because access revocation, session expiry, or a durable save failure
+        // can land while checkReferences is in flight.
+        this.#assertAuthorized(input.documentId, input.context);
+        this.#durability.assertWritable(
+          input.documentId,
+          input.update.byteLength,
+        );
         this.#durability.rememberReferences(input.documentId, unknown);
       }
       this.#durability.reserveMutation({
@@ -173,6 +171,23 @@ export class DocumentMutationPreflight {
     } catch (error) {
       this.#releaseLease(input.connection);
       throw error;
+    }
+  }
+
+  #assertAuthorized(
+    documentId: string,
+    context: RoomDocumentConnectionContext,
+  ): void {
+    if (
+      !context.canWrite ||
+      context.sessionExpiresAt <= Date.now() ||
+      this.#disconnects.isDisconnected(
+        documentId,
+        context.actorId,
+        context.disconnectMark,
+      )
+    ) {
+      throw new RuntimeConnectionError("Document mutation is not authorized");
     }
   }
 

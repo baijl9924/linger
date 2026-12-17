@@ -261,6 +261,108 @@ describe("Document Runtime mutation preflight", () => {
       await realtime.destroy();
     }
   });
+
+  it("rejects an in-flight mutation when actor access is revoked during reference validation", async () => {
+    const { bodies } = await memoryBodies();
+    bodies.knownThreads.add("document_thread_revoked_1");
+    let validationStarted!: () => void;
+    const validationObserved = new Promise<void>((resolve) => {
+      validationStarted = resolve;
+    });
+    let releaseValidation!: () => void;
+    const validationGate = new Promise<void>((resolve) => {
+      releaseValidation = resolve;
+    });
+    bodies.beforeCheckReferences = async () => {
+      validationStarted();
+      await validationGate;
+      return "available" as const;
+    };
+    const realtime = await startRealtimeServer(bodies);
+    const editor = await connectRealtimeClient({
+      token: "revoked_editor",
+      url: wsUrl(realtime.address),
+    });
+    const observer = await connectRealtimeClient({
+      token: "observer",
+      url: wsUrl(realtime.address),
+    });
+    const observerBefore = Y.encodeStateAsUpdate(observer.document);
+
+    try {
+      addCommentMarkToFirstText(editor.document, "document_thread_revoked_1");
+      await Promise.race([validationObserved, rejectAfter(2_000)]);
+
+      // TeamHub revokes the editor's access while reference validation is pending.
+      realtime.disconnect(documentId, "actor_revoked_editor");
+      releaseValidation();
+
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(bodies.saves).toHaveLength(0);
+      expect(
+        Buffer.from(Y.encodeStateAsUpdate(observer.document)).equals(
+          Buffer.from(observerBefore),
+        ),
+      ).toBe(true);
+    } finally {
+      releaseValidation();
+      editor.provider.destroy();
+      observer.provider.destroy();
+      await realtime.destroy();
+    }
+  });
+
+  it("rejects an in-flight mutation when the session expires during reference validation", async () => {
+    const { bodies } = await memoryBodies();
+    bodies.knownThreads.add("document_thread_expired_1");
+    let validationStarted!: () => void;
+    let releaseValidation!: () => void;
+    const validationObserved = new Promise<void>((resolve) => {
+      validationStarted = resolve;
+    });
+    const validationGate = new Promise<void>((resolve) => {
+      releaseValidation = resolve;
+    });
+    bodies.beforeCheckReferences = async () => {
+      validationStarted();
+      await validationGate;
+      return "available" as const;
+    };
+    const realtime = await startRealtimeServer(bodies);
+    const expiringEditor = await connectRealtimeClient({
+      token: "expiring_editor",
+      expiresInMs: 400,
+      url: wsUrl(realtime.address),
+    });
+    const observer = await connectRealtimeClient({
+      token: "observer_expire",
+      url: wsUrl(realtime.address),
+    });
+    const observerBefore = Y.encodeStateAsUpdate(observer.document);
+
+    try {
+      addCommentMarkToFirstText(
+        expiringEditor.document,
+        "document_thread_expired_1",
+      );
+      await Promise.race([validationObserved, rejectAfter(2_000)]);
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      releaseValidation();
+
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      expect(bodies.saves).toHaveLength(0);
+      expect(
+        Buffer.from(Y.encodeStateAsUpdate(observer.document)).equals(
+          Buffer.from(observerBefore),
+        ),
+      ).toBe(true);
+    } finally {
+      releaseValidation();
+      expiringEditor.provider.destroy();
+      observer.provider.destroy();
+      await realtime.destroy();
+    }
+  });
 });
 
 // The initial state leaves 1 KiB of the state bundle budget, so appending 4 KiB
