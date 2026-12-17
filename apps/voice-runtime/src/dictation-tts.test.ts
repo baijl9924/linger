@@ -1702,4 +1702,187 @@ describe("DictationBargeInGate", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("never lets a preempted reply clear the superseding reply's queued audio", async () => {
+    let releaseFirstCapture!: () => void;
+    let firstCaptureEntered!: () => void;
+    let releaseSecondPlayout!: () => void;
+    let secondPlayoutEntered!: () => void;
+    const firstCaptureStarted = new Promise<void>((resolve) => {
+      firstCaptureEntered = resolve;
+    });
+    const firstCaptureGate = new Promise<void>((resolve) => {
+      releaseFirstCapture = resolve;
+    });
+    const secondPlayoutStarted = new Promise<void>((resolve) => {
+      secondPlayoutEntered = resolve;
+    });
+    const secondPlayoutGate = new Promise<void>((resolve) => {
+      releaseSecondPlayout = resolve;
+    });
+    let captureCalls = 0;
+    let clearQueueCalls = 0;
+
+    const controller = new DictationTtsController({
+      synthesize: vi.fn(async () => ({
+        pcm: new Int16Array(480).fill(1),
+        sampleRate: 24_000,
+      })),
+      synthesizeStream: vi.fn(async function* (input) {
+        const value = input.text.includes("First") ? 1 : 2;
+        yield { pcm: new Int16Array(480).fill(value), sampleRate: 24_000 };
+      }),
+      publishTrack: async () => ({
+        queuedDuration: 0,
+        captureFrame: async () => {
+          captureCalls += 1;
+          if (captureCalls === 1) {
+            firstCaptureEntered();
+            await firstCaptureGate;
+          }
+        },
+        waitForPlayout: async () => {
+          secondPlayoutEntered();
+          await secondPlayoutGate;
+        },
+        clearQueue: () => {
+          clearQueueCalls += 1;
+        },
+        close: async () => undefined,
+      }),
+    });
+
+    const first = controller.speak({
+      messageId: "msg_1",
+      text: "First reply.",
+    });
+    await firstCaptureStarted;
+
+    // Preempting reply #1 clears the sink once synchronously, then queues reply #2.
+    const second = controller.speak({
+      messageId: "msg_2",
+      text: "Second reply.",
+    });
+    await secondPlayoutStarted;
+    expect(clearQueueCalls).toBe(1);
+
+    // Waking superseded reply #1 while reply #2 is playing must not clear the sink.
+    releaseFirstCapture();
+    await first;
+    expect(clearQueueCalls).toBe(1);
+
+    releaseSecondPlayout();
+    await second;
+    await controller.close();
+  });
+
+  it("waits for superseded speak tasks before closing the sink in close()", async () => {
+    let releaseFirstCapture!: () => void;
+    let firstCaptureEntered!: () => void;
+    const firstCaptureStarted = new Promise<void>((resolve) => {
+      firstCaptureEntered = resolve;
+    });
+    const firstCaptureGate = new Promise<void>((resolve) => {
+      releaseFirstCapture = resolve;
+    });
+    let captureCalls = 0;
+    let clearQueueCalls = 0;
+    let sinkClosed = false;
+    let firstTaskSettled = false;
+
+    const controller = new DictationTtsController({
+      synthesize: vi.fn(async () => ({
+        pcm: new Int16Array(480).fill(1),
+        sampleRate: 24_000,
+      })),
+      synthesizeStream: vi.fn(async function* (input) {
+        const value = input.text.includes("First") ? 1 : 2;
+        yield { pcm: new Int16Array(480).fill(value), sampleRate: 24_000 };
+      }),
+      publishTrack: async () => ({
+        queuedDuration: 0,
+        captureFrame: async () => {
+          captureCalls += 1;
+          if (captureCalls === 1) {
+            firstCaptureEntered();
+            await firstCaptureGate;
+          }
+        },
+        waitForPlayout: async () => undefined,
+        clearQueue: () => {
+          clearQueueCalls += 1;
+        },
+        close: async () => {
+          sinkClosed = true;
+        },
+      }),
+    });
+
+    const first = controller
+      .speak({ messageId: "msg_1", text: "First reply." })
+      .then(() => {
+        firstTaskSettled = true;
+      });
+    await firstCaptureStarted;
+
+    const second = controller.speak({
+      messageId: "msg_2",
+      text: "Second reply.",
+    });
+    await second;
+
+    const closePromise = controller.close();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sinkClosed).toBe(false);
+
+    releaseFirstCapture();
+    await Promise.all([first, closePromise]);
+    expect(firstTaskSettled).toBe(true);
+    expect(sinkClosed).toBe(true);
+    expect(clearQueueCalls).toBe(2);
+  });
+
+  it("still flushes a late in-flight captureFrame when canceled with no superseding reply", async () => {
+    let releaseCapture!: () => void;
+    let captureEntered!: () => void;
+    const captureStarted = new Promise<void>((resolve) => {
+      captureEntered = resolve;
+    });
+    const captureGate = new Promise<void>((resolve) => {
+      releaseCapture = resolve;
+    });
+    let clearQueueCalls = 0;
+
+    const controller = new DictationTtsController({
+      synthesize: vi.fn(async () => ({
+        pcm: new Int16Array(480).fill(1),
+        sampleRate: 24_000,
+      })),
+      synthesizeStream: vi.fn(async function* () {
+        yield { pcm: new Int16Array(480).fill(1), sampleRate: 24_000 };
+      }),
+      publishTrack: async () => ({
+        queuedDuration: 0,
+        captureFrame: async () => {
+          captureEntered();
+          await captureGate;
+        },
+        waitForPlayout: async () => undefined,
+        clearQueue: () => {
+          clearQueueCalls += 1;
+        },
+        close: async () => undefined,
+      }),
+    });
+
+    const task = controller.speak({ messageId: "msg_1", text: "Hello." });
+    await captureStarted;
+    controller.cancel("barge_in");
+    expect(clearQueueCalls).toBe(1);
+
+    releaseCapture();
+    await task;
+    expect(clearQueueCalls).toBe(2);
+    await controller.close();
+  });
 });

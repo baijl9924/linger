@@ -275,7 +275,7 @@ export class DictationTtsController {
   #generation = 0;
   #activeController?: AbortController;
   #activeMessageId?: string;
-  #activeTask?: Promise<void>;
+  readonly #activeTasks = new Set<Promise<void>>();
   #playing = false;
   #audible = false;
   #paused = false;
@@ -434,8 +434,10 @@ export class DictationTtsController {
       requestedAt: Date.now(),
       warmUpPending: this.#warming !== undefined,
       signal: controller.signal,
+    }).finally(() => {
+      this.#activeTasks.delete(task);
     });
-    this.#activeTask = task;
+    this.#activeTasks.add(task);
     return task;
   }
 
@@ -573,7 +575,7 @@ export class DictationTtsController {
     this.#closed = true;
     this.cancel("shutdown");
     this.#warmController?.abort("shutdown");
-    await this.#activeTask?.catch(() => undefined);
+    await Promise.allSettled([...this.#activeTasks]);
     await this.#warming;
     const sink = this.#sink;
     this.#sink = undefined;
@@ -632,12 +634,10 @@ export class DictationTtsController {
     isCurrent: () => boolean,
     signal: AbortSignal,
   ): Promise<boolean> {
+    if (!isCurrent()) return false;
     if (this.#paused) {
       await this.#waitWhilePaused(signal);
-      if (!isCurrent()) {
-        sink.clearQueue();
-        return false;
-      }
+      if (!isCurrent()) return false;
     }
     this.#sentHistory.push(frameData);
     if (this.#sentHistory.length > maxReplayHistoryFrames) {
@@ -647,7 +647,11 @@ export class DictationTtsController {
       new AudioFrame(frameData, replySampleRate, 1, frameData.length),
     );
     if (!isCurrent()) {
-      sink.clearQueue();
+      // Only flush a frame that landed mid-cancel when no newer reply owns
+      // the sink; otherwise clearing here would wipe the superseding reply.
+      if (!this.#playing && !this.#closed) {
+        sink.clearQueue();
+      }
       return false;
     }
     return true;
@@ -660,10 +664,7 @@ export class DictationTtsController {
   ): Promise<boolean> {
     while (this.#replayQueue.length > 0) {
       if (this.#paused) await this.#waitWhilePaused(signal);
-      if (!isCurrent()) {
-        sink.clearQueue();
-        return false;
-      }
+      if (!isCurrent()) return false;
       const next = this.#replayQueue.shift();
       if (!next) break;
       const ok = await this.#captureFrameWithHistory(
@@ -688,6 +689,7 @@ export class DictationTtsController {
     isCurrent: () => boolean,
     signal: AbortSignal,
   ): Promise<boolean> {
+    if (!isCurrent()) return Promise.resolve(false);
     this.#replayQueue.push(frameData);
     return this.#drainReplayQueue(sink, isCurrent, signal);
   }
@@ -928,21 +930,12 @@ export class DictationTtsController {
           let sink: DictationTtsAudioSink | undefined;
           while (true) {
             await this.#waitWhilePaused(input.signal);
-            if (!isCurrent()) {
-              sink?.clearQueue();
-              break;
-            }
+            if (!isCurrent()) break;
             const frameData = await frameQueue.shift();
             if (!frameData) break;
-            if (!isCurrent()) {
-              sink?.clearQueue();
-              break;
-            }
+            if (!isCurrent()) break;
             sink ??= await sinkPromise;
-            if (!isCurrent()) {
-              sink.clearQueue();
-              break;
-            }
+            if (!isCurrent()) break;
             emittedAnyAudio = true;
             markSpeaking();
             const ok = await this.#captureInOrder(
@@ -1017,10 +1010,7 @@ export class DictationTtsController {
             offset < pcm.length;
             offset += replyFrameSamples
           ) {
-            if (!isCurrent()) {
-              sink.clearQueue();
-              return;
-            }
+            if (!isCurrent()) return;
             // AudioFrame hands rtc-node its whole backing buffer and ignores the
             // view offset, so each frame needs its own buffer.
             const slice = pcm.slice(
