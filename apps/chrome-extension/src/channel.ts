@@ -1,4 +1,24 @@
 const OPEN_TIMEOUT_MS = 5_000;
+// RFC 6455 caps control frame payloads at 125 bytes (2-byte code + 123-byte reason).
+const MAX_CLOSE_REASON_BYTES = 123;
+const UTF8_ENCODER = new TextEncoder();
+
+function truncateCloseReason(reason: string): string {
+  if (UTF8_ENCODER.encode(reason).byteLength <= MAX_CLOSE_REASON_BYTES) {
+    return reason;
+  }
+  let bytes = 0;
+  let result = "";
+  for (const character of reason) {
+    const charBytes = UTF8_ENCODER.encode(character).byteLength;
+    if (bytes + charBytes > MAX_CLOSE_REASON_BYTES) {
+      break;
+    }
+    bytes += charBytes;
+    result += character;
+  }
+  return result;
+}
 
 interface RelayCommandMessage {
   readonly id?: number;
@@ -65,13 +85,26 @@ export class WebSocketChannel implements RelayChannel {
   }
 
   close(reason?: string): void {
-    if (
-      this.#ws.readyState === WebSocket.OPEN ||
-      this.#ws.readyState === WebSocket.CONNECTING
-    ) {
-      this.#ws.close(1000, reason);
+    try {
+      if (
+        this.#ws.readyState === WebSocket.OPEN ||
+        this.#ws.readyState === WebSocket.CONNECTING
+      ) {
+        const safeReason =
+          reason === undefined ? undefined : truncateCloseReason(reason);
+        try {
+          this.#ws.close(1000, safeReason);
+        } catch {
+          try {
+            this.#ws.close(1000);
+          } catch {
+            // Best-effort close; always finalize local channel state below.
+          }
+        }
+      }
+    } finally {
+      this.#didClose();
     }
-    this.#didClose();
   }
 
   async #onMessage(data: string): Promise<void> {
