@@ -46,6 +46,8 @@ func ValidateManifest(raw json.RawMessage) (*jsonschema.Schema, error) {
 		return nil, err
 	}
 	compiler := jsonschema.NewCompiler()
+	// Disable the default file URL loader so manifest compilation never reads local files or external schemas.
+	compiler.UseLoader(nil)
 	if err := compiler.AddResource("urn:teamhub:skill-config", value); err != nil {
 		return nil, fmt.Errorf("invalid config_schema: %w", err)
 	}
