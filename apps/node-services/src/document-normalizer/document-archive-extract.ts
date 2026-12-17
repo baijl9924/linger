@@ -1,6 +1,4 @@
-import { gunzipSync } from "node:zlib";
-
-import JSZip from "jszip";
+import { gunzipSync, inflateRawSync } from "node:zlib";
 
 import {
   DocumentNormalizationError,
@@ -59,32 +57,31 @@ export async function listSafeZipFiles(
     throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
   }
   const expected = inspectZipEntries(source);
-  let archive: JSZip;
-  try {
-    archive = await JSZip.loadAsync(source, {
-      checkCRC32: false,
-      createFolders: false,
-    });
-  } catch {
-    throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
-  }
-
   const files: ArchiveFile[] = [];
+  let totalExtractedBytes = 0;
+
   for (const entry of expected) {
-    const file = archive.file(entry.name);
-    if (!file || file.dir) {
+    if (entry.encrypted) continue;
+    if (entry.isDirectory && entry.compressedBytes === 0) continue;
+    const remainingBudget =
+      archiveLimits.maxUncompressedBytes - totalExtractedBytes;
+    const maxBytes = Math.min(entry.uncompressedBytes, remainingBudget);
+    const bytes = readZipEntryBytes(source, entry, maxBytes);
+    if (
+      bytes.byteLength !== entry.uncompressedBytes ||
+      (entry.compressedBytes > 0 &&
+        bytes.byteLength / entry.compressedBytes >
+          archiveLimits.maxCompressionRatio)
+    ) {
       throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
     }
-    let bytes: Uint8Array;
-    try {
-      bytes = await file.async("uint8array");
-    } catch {
+    totalExtractedBytes += bytes.byteLength;
+    if (totalExtractedBytes > archiveLimits.maxUncompressedBytes) {
       throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
     }
-    if (bytes.byteLength > entry.uncompressedBytes) {
-      throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
+    if (entry.include) {
+      files.push({ bytes, filename: entry.name });
     }
-    files.push({ bytes, filename: entry.name });
   }
   return files;
 }
@@ -100,8 +97,45 @@ export function archiveEntryHeading(filename: string): string {
 }
 
 interface InspectedZipEntry {
+  compressedBytes: number;
+  compressionMethod: number;
+  dataOffset: number;
+  encrypted: boolean;
+  include: boolean;
+  isDirectory: boolean;
   name: string;
   uncompressedBytes: number;
+}
+
+function readZipEntryBytes(
+  source: Uint8Array,
+  entry: InspectedZipEntry,
+  maxBytes: number,
+): Uint8Array {
+  const payload = source.subarray(
+    entry.dataOffset,
+    entry.dataOffset + entry.compressedBytes,
+  );
+  if (entry.compressionMethod === 0) {
+    return entry.include ? payload.slice() : payload;
+  }
+  if (entry.compressedBytes === 0) {
+    throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
+  }
+  // Enforce a native zlib output ceiling before allocation so a forged header
+  // cannot inflate an unbounded stream in memory.
+  try {
+    const inflated = inflateRawSync(payload, {
+      maxOutputLength: Math.max(1, maxBytes),
+    });
+    return new Uint8Array(
+      inflated.buffer,
+      inflated.byteOffset,
+      inflated.byteLength,
+    );
+  } catch {
+    throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
+  }
 }
 
 function inspectZipEntries(source: Uint8Array): InspectedZipEntry[] {
@@ -162,26 +196,46 @@ function inspectZipEntries(source: Uint8Array): InspectedZipEntry[] {
     if (
       entryEnd > eocdOffset ||
       diskStart !== 0 ||
+      compressedBytes === 0xffffffff ||
+      uncompressedBytes === 0xffffffff ||
       localHeaderOffset === 0xffffffff ||
       containsZip64Extra(view, cursor + 46 + filenameLength, extraLength)
     ) {
       throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
     }
-    const name = decoder.decode(
-      source.subarray(cursor + 46, cursor + 46 + filenameLength),
+    const nameBytes = source.subarray(
+      cursor + 46,
+      cursor + 46 + filenameLength,
     );
+    const name = decoder.decode(nameBytes);
     cursor = entryEnd;
-    if (name.endsWith("/")) continue;
-    if (shouldSkipArchivePath(name)) continue;
-    if ((flags & 0x1) !== 0) continue;
-    if (isUnsafeZipPath(name)) {
+
+    const isDirectory = name.endsWith("/");
+    const encrypted = (flags & 0x1) !== 0;
+    const include = !isDirectory && !shouldSkipArchivePath(name) && !encrypted;
+
+    if (isUnsafeZipPath(name) || names.has(name)) {
       throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
     }
-    if (compressionMethod !== 0 && compressionMethod !== 8) {
-      throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
-    }
-    if (compressionMethod === 0 && compressedBytes !== uncompressedBytes) {
-      throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
+    names.add(name);
+
+    if (!encrypted) {
+      if (compressionMethod !== 0 && compressionMethod !== 8) {
+        throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
+      }
+      if (compressionMethod === 0 && compressedBytes !== uncompressedBytes) {
+        throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
+      }
+      if (
+        compressionMethod === 8 &&
+        compressedBytes === 0 &&
+        uncompressedBytes > 0
+      ) {
+        throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
+      }
+      if (isDirectory && uncompressedBytes !== 0) {
+        throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
+      }
     }
     if (
       uncompressedBytes > archiveLimits.maxSingleEntryBytes ||
@@ -194,17 +248,30 @@ function inspectZipEntries(source: Uint8Array): InspectedZipEntry[] {
     if (totalUncompressedBytes > archiveLimits.maxUncompressedBytes) {
       throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
     }
-    if (names.has(name)) {
-      throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
-    }
-    names.add(name);
-    inspectLocalZipEntry(
+
+    const dataOffset = inspectLocalZipEntry(
+      source,
       view,
       localHeaderOffset,
-      compressedBytes,
+      {
+        compressedBytes,
+        compressionMethod,
+        flags,
+        nameBytes,
+        uncompressedBytes,
+      },
       centralDirectoryOffset,
     );
-    entries.push({ name, uncompressedBytes });
+    entries.push({
+      compressedBytes,
+      compressionMethod,
+      dataOffset,
+      encrypted,
+      include,
+      isDirectory,
+      name,
+      uncompressedBytes,
+    });
   }
 
   if (cursor !== centralDirectoryOffset + centralDirectorySize) {
@@ -216,27 +283,66 @@ function inspectZipEntries(source: Uint8Array): InspectedZipEntry[] {
   );
 }
 
+interface ExpectedLocalZipEntry {
+  compressedBytes: number;
+  compressionMethod: number;
+  flags: number;
+  nameBytes: Uint8Array;
+  uncompressedBytes: number;
+}
+
 function inspectLocalZipEntry(
+  source: Uint8Array,
   view: DataView,
   offset: number,
-  compressedBytes: number,
+  expected: ExpectedLocalZipEntry,
   centralDirectoryOffset: number,
-): void {
+): number {
   if (
     offset + 30 > centralDirectoryOffset ||
     view.getUint32(offset, true) !== 0x04034b50
   ) {
     throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
   }
+  const localFlags = view.getUint16(offset + 6, true);
+  const localCompressionMethod = view.getUint16(offset + 8, true);
+  const localCompressedBytes = view.getUint32(offset + 18, true);
+  const localUncompressedBytes = view.getUint32(offset + 22, true);
   const filenameLength = view.getUint16(offset + 26, true);
   const extraLength = view.getUint16(offset + 28, true);
   const dataOffset = offset + 30 + filenameLength + extraLength;
+  const usesDataDescriptor =
+    (expected.flags & 0x8) !== 0 || (localFlags & 0x8) !== 0;
   if (
-    dataOffset + compressedBytes > centralDirectoryOffset ||
-    containsZip64Extra(view, offset + 30 + filenameLength, extraLength)
+    dataOffset + expected.compressedBytes > centralDirectoryOffset ||
+    (localFlags & 0x1) !== (expected.flags & 0x1) ||
+    localCompressionMethod !== expected.compressionMethod ||
+    filenameLength !== expected.nameBytes.byteLength ||
+    containsZip64Extra(view, offset + 30 + filenameLength, extraLength) ||
+    !bytesEqual(
+      source.subarray(offset + 30, offset + 30 + filenameLength),
+      expected.nameBytes,
+    ) ||
+    (!usesDataDescriptor &&
+      (localCompressedBytes !== expected.compressedBytes ||
+        localUncompressedBytes !== expected.uncompressedBytes)) ||
+    (usesDataDescriptor &&
+      ((localCompressedBytes !== 0 &&
+        localCompressedBytes !== expected.compressedBytes) ||
+        (localUncompressedBytes !== 0 &&
+          localUncompressedBytes !== expected.uncompressedBytes)))
   ) {
     throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
   }
+  return dataOffset;
+}
+
+function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.byteLength !== right.byteLength) return false;
+  for (let index = 0; index < left.byteLength; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
 }
 
 function containsZip64Extra(
