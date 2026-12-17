@@ -808,9 +808,16 @@ export class DictationTtsController {
         });
         noteChunks(streamChunks);
         let emittedAnyAudio = false;
+        const streamController = new AbortController();
+        const onReplyAbort = () => streamController.abort(input.signal.reason);
+        if (input.signal.aborted) {
+          streamController.abort(input.signal.reason);
+        } else {
+          input.signal.addEventListener("abort", onReplyAbort, { once: true });
+        }
         const frameQueue = new BoundedFrameQueue(
           maxBufferedReplyFrames,
-          input.signal,
+          streamController.signal,
         );
         const producer = (async () => {
           const stage = new Int16Array(replyFrameSamples);
@@ -857,7 +864,7 @@ export class DictationTtsController {
                 useGpu: this.#defaults.useGpu,
                 keepLoadedSeconds: this.#defaults.keepLoadedSeconds,
                 ...(ttsContextId ? { contextId: ttsContextId } : {}),
-                signal: input.signal,
+                signal: streamController.signal,
               });
               for await (const chunk of pcmStream) {
                 if (!isCurrent()) return;
@@ -959,6 +966,7 @@ export class DictationTtsController {
           }
           streamed = true;
         } catch (error) {
+          streamController.abort(error);
           frameQueue.close();
           await producer.catch(() => undefined);
           if (
@@ -970,6 +978,8 @@ export class DictationTtsController {
           } else {
             throw error;
           }
+        } finally {
+          input.signal.removeEventListener("abort", onReplyAbort);
         }
       }
 

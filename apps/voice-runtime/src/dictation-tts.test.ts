@@ -1702,4 +1702,103 @@ describe("DictationBargeInGate", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("aborts the upstream fetch and cancels the stream body when a local TTS stream consumer exits early", async () => {
+    let fetchSignal: AbortSignal | undefined;
+    let bodyCanceled = false;
+    const pcmChunk = new Uint8Array(new Int16Array(480).fill(7).buffer);
+    let sentFirst = false;
+
+    const streamer = createLocalTtsStreamer(
+      {
+        url: "http://127.0.0.1:4100",
+        token: "test-token",
+        tenantId: "t1",
+        ownerActorId: "a1",
+        computerId: "c1",
+      },
+      {
+        fetchImpl: async (_input: RequestInfo | URL, init?: RequestInit) => {
+          fetchSignal = init?.signal ?? undefined;
+          const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (!sentFirst) {
+                sentFirst = true;
+                controller.enqueue(pcmChunk);
+                return;
+              }
+              // Keep stream open until canceled by early consumer exit.
+            },
+            cancel() {
+              bodyCanceled = true;
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers: { "x-audio-sample-rate": "24000" },
+          });
+        },
+      },
+    );
+
+    const caller = new AbortController();
+    let chunks = 0;
+    for await (const chunk of streamer({
+      text: "Hello.",
+      signal: caller.signal,
+    })) {
+      expect(chunk.pcm.length).toBeGreaterThan(0);
+      chunks += 1;
+      break;
+    }
+
+    expect(chunks).toBe(1);
+    expect(fetchSignal?.aborted).toBe(true);
+    expect(bodyCanceled).toBe(true);
+  });
+
+  it("aborts the streaming producer immediately when the audio sink fails mid-reply", async () => {
+    let producerSignal: AbortSignal | undefined;
+    const controller = new DictationTtsController({
+      synthesize: vi.fn(async () => ({
+        pcm: new Int16Array(480),
+        sampleRate: 24_000,
+      })),
+      synthesizeStream: vi.fn(async function* (input) {
+        producerSignal = input.signal;
+        yield { pcm: new Int16Array(480).fill(5), sampleRate: 24_000 };
+        await new Promise<void>((resolve) => {
+          if (input.signal.aborted) {
+            resolve();
+            return;
+          }
+          input.signal.addEventListener("abort", () => resolve(), {
+            once: true,
+          });
+        });
+      }),
+      publishTrack: async () => ({
+        queuedDuration: 0,
+        captureFrame: async () => {
+          throw new Error("sink capture failed");
+        },
+        waitForPlayout: async () => undefined,
+        clearQueue: () => undefined,
+        close: async () => undefined,
+      }),
+    });
+
+    const outcome = await Promise.race([
+      controller
+        .speak({ messageId: "msg_fail", text: "Hello there." })
+        .then(() => "settled"),
+      new Promise<string>((resolve) =>
+        setTimeout(() => resolve("timed_out"), 1_000),
+      ),
+    ]);
+
+    expect(outcome).toBe("settled");
+    expect(producerSignal?.aborted).toBe(true);
+    expect(controller.isPlaying).toBe(false);
+  });
 });

@@ -572,6 +572,7 @@ export function createLocalTtsStreamer(
     );
     const reader = response.body.getReader();
     let yieldedSamples = 0;
+    let completed = false;
 
     try {
       while (true) {
@@ -609,11 +610,12 @@ export function createLocalTtsStreamer(
           "Local TTS stream returned empty audio",
         );
       }
-    } catch (error) {
-      requestController.abort();
-      await reader.cancel().catch(() => undefined);
-      throw error;
+      completed = true;
     } finally {
+      if (!completed) {
+        requestController.abort();
+        await reader.cancel().catch(() => undefined);
+      }
       input.signal.removeEventListener("abort", onInputAbort);
       try {
         reader.releaseLock();
