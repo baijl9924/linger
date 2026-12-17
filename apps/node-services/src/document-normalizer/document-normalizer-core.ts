@@ -77,10 +77,10 @@ export async function normalizeDocumentContent(
       ).extractMailMarkdown(input.source);
       break;
     case "zip":
-      markdown = await extractZipMarkdown(input);
+      markdown = await extractZipMarkdown(input, maxOutputBytes);
       break;
     case "gzip":
-      markdown = await extractGzipMarkdown(input);
+      markdown = await extractGzipMarkdown(input, maxOutputBytes);
       break;
     case "svg":
       markdown = (await import("./document-svg-extract.js")).svgToMarkdown(
@@ -93,10 +93,18 @@ export async function normalizeDocumentContent(
       markdown = await extractOfficeMarkdown(input.source, "html");
       break;
     case "csv":
-      markdown = delimitedToMarkdown(decodeUtf8Text(input.source), ",");
+      markdown = delimitedToMarkdown(
+        decodeUtf8Text(input.source),
+        ",",
+        maxOutputBytes,
+      );
       break;
     case "tsv":
-      markdown = delimitedToMarkdown(decodeUtf8Text(input.source), "\t");
+      markdown = delimitedToMarkdown(
+        decodeUtf8Text(input.source),
+        "\t",
+        maxOutputBytes,
+      );
       break;
     case "json":
       markdown = jsonToMarkdown(decodeUtf8Text(input.source));
@@ -144,21 +152,34 @@ export function canonicalizeMarkdown(
 
 async function extractZipMarkdown(
   input: DocumentNormalizationInput,
+  maxOutputBytes: number,
 ): Promise<string> {
   const nestedDepth = nextArchiveDepth(input.archiveDepth);
   const entries = await listSafeZipFiles(input.source);
   const sections: string[] = [];
+  let usedBytes = 0;
   for (const entry of entries) {
+    const prefix = `## ${archiveEntryHeading(entry.filename)}\n\n`;
+    const prefixBytes = utf8NfcByteLength(prefix);
+    const joinBytes = sections.length > 0 ? 1 : 0;
+    const remainingBytes = Math.max(
+      0,
+      maxOutputBytes - usedBytes - joinBytes - prefixBytes,
+    );
     try {
-      const markdown = await normalizeDocumentContent({
-        archiveDepth: nestedDepth,
-        filename: entry.filename,
-        mediaType: "application/octet-stream",
-        source: entry.bytes,
-      });
+      const markdown = await normalizeDocumentContent(
+        {
+          archiveDepth: nestedDepth,
+          filename: entry.filename,
+          mediaType: "application/octet-stream",
+          source: entry.bytes,
+        },
+        remainingBytes,
+      );
       const body = new TextDecoder().decode(markdown).replace(/\n$/u, "");
       if (!body) continue;
-      sections.push(`## ${archiveEntryHeading(entry.filename)}\n\n${body}`);
+      sections.push(`${prefix}${body}`);
+      usedBytes += joinBytes + prefixBytes + markdown.byteLength;
     } catch (error) {
       if (!(error instanceof DocumentNormalizationError)) throw error;
       if (
@@ -174,16 +195,20 @@ async function extractZipMarkdown(
 
 async function extractGzipMarkdown(
   input: DocumentNormalizationInput,
+  maxOutputBytes: number,
 ): Promise<string> {
   const nestedDepth = nextArchiveDepth(input.archiveDepth);
   const inflated = inflateGzip(input.source);
   return new TextDecoder().decode(
-    await normalizeDocumentContent({
-      archiveDepth: nestedDepth,
-      filename: stripGzipExtension(input.filename),
-      mediaType: "application/octet-stream",
-      source: inflated,
-    }),
+    await normalizeDocumentContent(
+      {
+        archiveDepth: nestedDepth,
+        filename: stripGzipExtension(input.filename),
+        mediaType: "application/octet-stream",
+        source: inflated,
+      },
+      maxOutputBytes,
+    ),
   );
 }
 
@@ -200,73 +225,179 @@ function decodeUtf8Text(source: Uint8Array): string {
   return decoded;
 }
 
-function delimitedToMarkdown(text: string, delimiter: string): string {
-  const rows = parseDelimitedRows(text, delimiter);
-  if (rows.length === 0) {
-    throw new DocumentNormalizationError("DOCUMENT_SOURCE_EMPTY");
-  }
-  const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
-  const padded = rows.map((row) =>
-    Array.from({ length: width }, (_, index) =>
-      escapeMarkdownTableCell(row[index] ?? ""),
-    ),
-  );
-  const header = padded[0] ?? [];
-  const body = padded.slice(1);
-  return [
-    `| ${header.join(" | ")} |`,
-    `| ${header.map(() => "---").join(" | ")} |`,
-    ...body.map((row) => `| ${row.join(" | ")} |`),
-  ].join("\n");
+interface DelimitedTableDimensions {
+  rowCount: number;
+  width: number;
 }
 
-function parseDelimitedRows(text: string, delimiter: string): string[][] {
-  const rows: string[][] = [];
+function utf8NfcByteLength(value: string): number {
+  const rawBytes = Buffer.byteLength(value, "utf8");
+  return rawBytes === value.length
+    ? rawBytes
+    : Buffer.byteLength(value.normalize("NFC"), "utf8");
+}
+
+function isNonWhitespaceChar(
+  text: string,
+  index: number,
+  code: number,
+): boolean {
+  if (code > 0x20 && code < 0x7f) return true;
+  if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
+    return false;
+  }
+  return text[index]!.trim().length > 0;
+}
+
+function delimitedToMarkdown(
+  text: string,
+  delimiter: string,
+  maxOutputBytes: number,
+): string {
+  const { rowCount, width } = scanDelimitedRows(text, delimiter);
+  if (rowCount === 0) {
+    throw new DocumentNormalizationError("DOCUMENT_SOURCE_EMPTY");
+  }
+  // Every data row emits at least "| " + (width - 1) * " | " + " |\n"
+  // (3 * width + 2 bytes) and the separator emits 6 * width + 2 bytes.
+  const minBytes = rowCount * (3 * width + 2) + (6 * width + 2);
+  if (minBytes > maxOutputBytes) {
+    throw new DocumentNormalizationError("DOCUMENT_MARKDOWN_TOO_LARGE");
+  }
+  const separator = `| ${Array.from({ length: width }, () => "---").join(" | ")} |`;
+  const lines: string[] = [];
+  let totalBytes = separator.length + 1;
+  let emittedRows = 0;
+  scanDelimitedRows(text, delimiter, width, (row) => {
+    for (let col = 0; col < row.length; col += 1) {
+      row[col] = escapeMarkdownTableCell(row[col]!);
+    }
+    while (row.length < width) {
+      row.push("");
+    }
+    const line = `| ${row.join(" | ")} |`;
+    totalBytes += utf8NfcByteLength(line) + 1;
+    if (totalBytes > maxOutputBytes) {
+      throw new DocumentNormalizationError("DOCUMENT_MARKDOWN_TOO_LARGE");
+    }
+    lines.push(line);
+    if (emittedRows === 0) {
+      lines.push(separator);
+    }
+    emittedRows += 1;
+  });
+  return lines.join("\n");
+}
+
+// Pass 1 omits onRow to validate quotes and measure dimensions without
+// allocating cells or rows; pass 2 streams one row at a time within maxColumns.
+function scanDelimitedRows(
+  text: string,
+  delimiter: string,
+  maxColumns = 0,
+  onRow?: (row: string[]) => void,
+): DelimitedTableDimensions {
+  const delimiterCode = delimiter.charCodeAt(0);
+  let rowCount = 0;
+  let width = 0;
+  let rowCols = 0;
   let row: string[] = [];
   let field = "";
+  let rowHasText = false;
+  let discardRow = false;
   let inQuotes = false;
+  let segmentStart = 0;
+
+  const flushSegment = (end: number): void => {
+    if (end <= segmentStart) return;
+    if (!onRow) {
+      for (let i = segmentStart; i < end && !rowHasText; i += 1) {
+        if (isNonWhitespaceChar(text, i, text.charCodeAt(i))) {
+          rowHasText = true;
+        }
+      }
+      return;
+    }
+    if (discardRow) return;
+    const chunk = text.slice(segmentStart, end);
+    if (!rowHasText && chunk.trim().length > 0) rowHasText = true;
+    field += chunk;
+  };
+
+  const finishField = (): void => {
+    rowCols += 1;
+    if (!onRow) return;
+    if (!discardRow) {
+      if (row.length < maxColumns) {
+        row.push(field);
+      } else {
+        discardRow = true;
+        row = [];
+      }
+    }
+    field = "";
+  };
+
+  const finishRow = (): void => {
+    finishField();
+    if (rowHasText) {
+      rowCount += 1;
+      if (rowCols > width) width = rowCols;
+      if (onRow && !discardRow) onRow(row);
+    }
+    rowCols = 0;
+    row = [];
+    rowHasText = false;
+    discardRow = false;
+  };
+
   for (let index = 0; index < text.length; index += 1) {
-    const character = text[index] ?? "";
+    const code = text.charCodeAt(index);
     if (inQuotes) {
-      if (character === '"') {
-        if (text[index + 1] === '"') {
-          field += '"';
+      if (code === 0x22) {
+        flushSegment(index);
+        if (text.charCodeAt(index + 1) === 0x22) {
+          rowHasText = true;
+          if (onRow && !discardRow) field += '"';
           index += 1;
         } else {
           inQuotes = false;
         }
-      } else {
-        field += character;
+        segmentStart = index + 1;
       }
       continue;
     }
-    if (character === '"') {
+    if (code === 0x22) {
+      flushSegment(index);
       inQuotes = true;
+      segmentStart = index + 1;
       continue;
     }
-    if (character === delimiter) {
-      row.push(field);
-      field = "";
+    if (code === delimiterCode) {
+      flushSegment(index);
+      finishField();
+      segmentStart = index + 1;
       continue;
     }
-    if (character === "\n") {
-      row.push(field);
-      if (row.some((value) => value.trim())) rows.push(row);
-      row = [];
-      field = "";
+    if (code === 0x0a) {
+      flushSegment(index);
+      finishRow();
+      segmentStart = index + 1;
       continue;
     }
-    if (character === "\r") continue;
-    field += character;
+    if (code === 0x0d) {
+      flushSegment(index);
+      segmentStart = index + 1;
+    }
   }
   if (inQuotes) {
     throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
   }
-  if (field.length > 0 || row.length > 0) {
-    row.push(field);
-    if (row.some((value) => value.trim())) rows.push(row);
+  flushSegment(text.length);
+  if (rowHasText) {
+    finishRow();
   }
-  return rows;
+  return { rowCount, width };
 }
 
 function jsonToMarkdown(text: string): string {

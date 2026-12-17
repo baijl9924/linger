@@ -346,6 +346,116 @@ describe("document normalization", () => {
     ).rejects.toMatchObject({ code: "DOCUMENT_MARKDOWN_TOO_LARGE" });
   });
 
+  it.each([
+    ["text/csv", ","],
+    ["text/tab-separated-values", "\t"],
+  ])(
+    "rejects skewed delimited tables before padding expansion: %s",
+    async (mediaType, delimiter) => {
+      const source = encode(
+        `a${delimiter.repeat(39_999)}\n${"x\n".repeat(39_999)}`,
+      );
+      expect(source.byteLength).toBeLessThan(MAX_DOCUMENT_SOURCE_BYTES);
+      await expect(
+        normalizeDocumentContent({ mediaType, source }),
+      ).rejects.toMatchObject({
+        code: "DOCUMENT_MARKDOWN_TOO_LARGE",
+        disposition: "terminal",
+      });
+    },
+  );
+
+  it("enforces exact NFC output byte bounds and quote precedence for delimited tables", async () => {
+    const source = encode("Cafe\u0301\n");
+    const expected = "| Caf\u00e9 |\n| --- |\n";
+    const exactBytes = encode(expected).byteLength;
+
+    await expect(
+      normalizeDocumentContent(
+        { mediaType: "text/csv", source },
+        exactBytes,
+      ).then(decode),
+    ).resolves.toBe(expected);
+    await expect(
+      normalizeDocumentContent(
+        { mediaType: "text/csv", source },
+        exactBytes - 1,
+      ),
+    ).rejects.toMatchObject({ code: "DOCUMENT_MARKDOWN_TOO_LARGE" });
+    await expect(
+      normalizeDocumentContent(
+        {
+          mediaType: "text/csv",
+          source: encode(`${"a\n".repeat(1_000)}"unterminated`),
+        },
+        128,
+      ),
+    ).rejects.toMatchObject({ code: "DOCUMENT_SOURCE_INVALID" });
+    await expect(
+      normalizeDocumentContent({
+        mediaType: "text/csv",
+        source: encode(`${" ,".repeat(1_000)}\na,b\n`),
+      }).then(decode),
+    ).resolves.toBe("| a | b |\n| --- | --- |\n");
+    await expect(
+      normalizeDocumentContent(
+        {
+          filename: "skewed.csv.gz",
+          mediaType: GZIP_MEDIA_TYPE,
+          source: gzipFixture(
+            encode(`a${",".repeat(39_999)}\n${"x\n".repeat(39_999)}`),
+          ),
+        },
+        4096,
+      ),
+    ).rejects.toMatchObject({ code: "DOCUMENT_MARKDOWN_TOO_LARGE" });
+  });
+
+  it("enforces cumulative output byte bounds across ZIP entries", async () => {
+    const exactZip = zipFixture([
+      { name: "Cafe\u0301.md", value: "one\n" },
+      { name: "two.md", value: "two\n" },
+      { name: "z-empty.txt", value: "   \n" },
+      { name: "z-photo.png", value: pngFixture() },
+    ]);
+    const expected = "## Caf\u00e9.md\n\none\n\n## two.md\n\ntwo\n";
+    const exactBytes = encode(expected).byteLength;
+
+    await expect(
+      normalizeDocumentContent(
+        { filename: "bundle.zip", mediaType: ZIP_MEDIA_TYPE, source: exactZip },
+        exactBytes,
+      ).then(decode),
+    ).resolves.toBe(expected);
+    await expect(
+      normalizeDocumentContent(
+        { filename: "bundle.zip", mediaType: ZIP_MEDIA_TYPE, source: exactZip },
+        exactBytes - 1,
+      ),
+    ).rejects.toMatchObject({ code: "DOCUMENT_MARKDOWN_TOO_LARGE" });
+
+    // Each skewed CSV entry fits under 200 KiB alone, but two exceed the budget.
+    const skewedCsv = `a${",".repeat(999)}\n${"x\n".repeat(49)}`;
+    const multiCsvZip = zipFixture([
+      { name: "part-1.csv", value: skewedCsv },
+      { name: "part-2.csv", value: skewedCsv },
+      { name: "part-3.csv", value: skewedCsv },
+    ]);
+    await expect(
+      normalizeDocumentContent(
+        {
+          filename: "tables.zip",
+          mediaType: ZIP_MEDIA_TYPE,
+          source: multiCsvZip,
+        },
+        200_000,
+      ),
+    ).rejects.toMatchObject({
+      code: "DOCUMENT_MARKDOWN_TOO_LARGE",
+      disposition: "terminal",
+    });
+  });
+
   it("normalizes LF and one trailing newline and enforces output size", () => {
     expect(decode(canonicalizeMarkdown("Cafe\u0301\r\nline\r\n\r\n"))).toBe(
       "Caf\u00e9\nline\n",
