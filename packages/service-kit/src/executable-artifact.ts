@@ -179,13 +179,19 @@ const WINDOWS_SCRIPT_HOST_MEDIA_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 function extractNormalizedExtension(filename: string): string {
-  const slashNormalized = filename.replaceAll("\\", "/");
-  const lastSlash = slashNormalized.lastIndexOf("/");
-  const leaf = (
-    lastSlash >= 0 ? slashNormalized.slice(lastSlash + 1) : slashNormalized
-  )
+  const slashNormalized = filename
     .trim()
-    .replace(/[. ]+$/, "");
+    .replaceAll("\\", "/")
+    .replace(/\/+$/, "");
+  const lastSlash = slashNormalized.lastIndexOf("/");
+  const rawLeaf =
+    lastSlash >= 0 ? slashNormalized.slice(lastSlash + 1) : slashNormalized;
+  // Strip Windows NTFS Alternate Data Stream suffixes (`file.exe::$DATA`) and
+  // trailing dots or whitespace that OS shell handlers ignore on launch.
+  const adsIndex = rawLeaf.indexOf(":");
+  const leaf = (adsIndex >= 0 ? rawLeaf.slice(0, adsIndex) : rawLeaf)
+    .trim()
+    .replace(/[.\s]+$/u, "");
   const dot = leaf.lastIndexOf(".");
   if (dot <= 0 || dot >= leaf.length - 1) {
     return "";
@@ -237,22 +243,25 @@ export function parseContentDispositionFilename(
   header: string | null | undefined,
 ): string | undefined {
   if (!header) return undefined;
-  const starMatch = /filename\*\s*=\s*(?:UTF-8|utf-8)?''([^;]+)/i.exec(header);
+  const starMatch =
+    /(?:^|;)\s*filename\*\s*=\s*(?:[^';\s]*)'[^';\s]*'([^;]+)/i.exec(header);
   if (starMatch?.[1]) {
+    const rawValue = starMatch[1].trim().replace(/^"+|"+$/g, "");
     try {
-      const decoded = decodeURIComponent(starMatch[1].trim()).trim();
+      const decoded = decodeURIComponent(rawValue).trim();
       if (decoded) return decoded;
     } catch {
-      const fallback = starMatch[1].trim();
-      if (fallback) return fallback;
+      if (rawValue) return rawValue;
     }
   }
-  const quotedMatch = /filename\s*=\s*"((?:\\.|[^"\\])*)"/i.exec(header);
+  const quotedMatch = /(?:^|;)\s*filename\s*=\s*"((?:\\.|[^"\\])*)"/i.exec(
+    header,
+  );
   if (quotedMatch?.[1]) {
     const unescaped = quotedMatch[1].replace(/\\(.)/g, "$1").trim();
     if (unescaped) return unescaped;
   }
-  const bareMatch = /filename\s*=\s*([^;\s]+)/i.exec(header);
+  const bareMatch = /(?:^|;)\s*filename\s*=\s*([^;\s]+)/i.exec(header);
   if (bareMatch?.[1]) {
     const cleaned = bareMatch[1].replace(/^"+|"+$/g, "").trim();
     if (cleaned) return cleaned;

@@ -31,6 +31,12 @@ describe("isBlockedExecutableFile", () => {
       "disk.vhdx",
       "runner.pyz",
       "runner.pyzw",
+      "bundle.app/",
+      "bundle.app///",
+      "setup.exe.\t",
+      "setup.exe::$DATA",
+      "run.bat:stream",
+      "C:\\Users\\demo\\setup.exe",
     ]) {
       expect(isBlockedExecutableFile(name), name).toBe(true);
     }
@@ -77,6 +83,21 @@ describe("parseContentDispositionFilename", () => {
         "attachment; filename=\"fallback.txt\"; filename*=UTF-8''deploy%20script.command",
       ),
     ).toBe("deploy script.command");
+    expect(
+      parseContentDispositionFilename(
+        "attachment; filename=\"fallback.txt\"; filename*=UTF-8'en'payload%20run.exe",
+      ),
+    ).toBe("payload run.exe");
+    expect(
+      parseContentDispositionFilename(
+        'attachment; x-filename="harmless.txt"; filename="payload.sh"',
+      ),
+    ).toBe("payload.sh");
+    expect(
+      parseContentDispositionFilename(
+        "attachment; x-filename*=UTF-8''harmless.txt; filename*=UTF-8'en-US'run.command",
+      ),
+    ).toBe("run.command");
     expect(parseContentDispositionFilename(null)).toBeUndefined();
   });
 });
