@@ -190,6 +190,37 @@ sources:
     );
   });
 
+  it("preserves valid block scalars, trailing quotes, and inline comments when repairing another broken line", () => {
+    const broken = `---
+type: Project Memory
+title: Project: Delivery"
+label: say "hi"
+resource: memory://session/1 # provenance
+description: |
+  Example: keep verbatim
+  - title: Literal: untouched
+  note: keeps trailing quote"
+---
+
+# Body
+`;
+
+    const normalized = normalizeOkfMarkdown(broken);
+    expect(normalized).toContain('title: "Project: Delivery"');
+    expect(normalized).toContain('label: say "hi"');
+    expect(normalized).toContain("resource: memory://session/1 # provenance");
+    expect(normalized).toContain("  - title: Literal: untouched");
+    expect(normalized).toContain('  note: keeps trailing quote"');
+    expect(parseOkfFrontmatter(normalized).fields).toMatchObject({
+      type: "Project Memory",
+      title: "Project: Delivery",
+      label: 'say "hi"',
+      resource: "memory://session/1",
+      description:
+        'Example: keep verbatim\n- title: Literal: untouched\nnote: keeps trailing quote"\n',
+    });
+  });
+
   it.each(["'", '"'])(
     "preserves valid %s quoted scalars with trailing comments",
     (quote) => {

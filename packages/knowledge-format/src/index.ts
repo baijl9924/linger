@@ -162,7 +162,7 @@ function repairOkfFrontmatter(raw: string): string {
   let document = parseDocument(repaired, options);
   // Valid YAML (especially block/multiline strings) must not be rewritten line by line.
   if (document.errors.some((error) => error.code !== "BAD_INDENT")) {
-    repaired = raw.split(/\r?\n/u).map(repairYamlLine).join("\n");
+    repaired = repairYamlLines(raw);
     document = parseDocument(repaired, options);
   }
   const aligned = repairRootMappingIndentation(repaired, document);
@@ -224,6 +224,31 @@ function repairRootMappingIndentation(
   return raw;
 }
 
+const BLOCK_SCALAR_HEADER =
+  /^(\s*(?:-\s+)?)(?:[A-Za-z_][\w-]*:\s*)?[|>][+-]?\d*[+-]?(?:\s+#.*)?$/u;
+
+function repairYamlLines(raw: string): string {
+  let blockParentIndent: number | undefined;
+  return raw
+    .split(/\r?\n/u)
+    .map((line) => {
+      const trimmed = line.trim();
+      const indent = line.length - line.trimStart().length;
+      if (blockParentIndent !== undefined) {
+        if (trimmed === "" || indent > blockParentIndent) {
+          return line;
+        }
+        blockParentIndent = undefined;
+      }
+      if (BLOCK_SCALAR_HEADER.test(line)) {
+        blockParentIndent = indent;
+        return line;
+      }
+      return repairYamlLine(line);
+    })
+    .join("\n");
+}
+
 function repairYamlLine(line: string): string {
   const match = line.match(
     /^(\s*(?:-\s+)?)([A-Za-z_][\w-]*):(?:\s+(.+?))?\s*$/u,
@@ -234,6 +259,16 @@ function repairYamlLine(line: string): string {
   const prefix = match[1] ?? "";
   const key = match[2] ?? "";
   const value = match[3].trim();
+  // Leave lines that already parse as valid YAML untouched so valid trailing
+  // quotes, URLs, and inline comments are never rewritten.
+  if (
+    parseDocument(`${key}: ${value}`, {
+      schema: "core",
+      uniqueKeys: true,
+    }).errors.length === 0
+  ) {
+    return line;
+  }
   const repaired = repairPlainScalar(value);
   return repaired === value ? line : `${prefix}${key}: ${repaired}`;
 }
