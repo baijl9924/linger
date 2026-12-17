@@ -511,4 +511,78 @@ describe("CaptureRecorder encoder failure", () => {
       await rm(directory, { recursive: true, force: true });
     }
   }, 10_000);
+
+  it("does not deadlock when the encoder writes more than a pipe buffer to stderr", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "voice-encoder-stderr-"));
+    const encoder = join(directory, "encoder");
+    const markerFile = join(directory, "stderr-done");
+    // Emit 256 KiB to stderr (well past the 64 KiB Linux pipe buffer), write a
+    // marker once stderr finishes unblocked, then drain stdin until EOF.
+    await writeFile(
+      encoder,
+      `#!/bin/sh
+head -c 262144 /dev/zero | tr '\\0' 'e' >&2
+echo done > '${markerFile}'
+cat >/dev/null
+exit 0
+`,
+      { mode: 0o700 },
+    );
+    const teamhub = new FakeTeamHub();
+    const recorder = new CaptureRecorder({
+      client: teamhub.client(),
+      ffmpegPath: encoder,
+    });
+    try {
+      recorder.followMetadata(directive());
+      const deadline = Date.now() + 3_000;
+      let marker = "";
+      while (Date.now() < deadline) {
+        marker = await readFile(markerFile, "utf8").catch(() => "");
+        if (marker.trim() === "done") break;
+        await sleep(50);
+      }
+      expect(marker.trim()).toBe("done");
+    } finally {
+      await recorder.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 10_000);
+
+  it("does not respawn an encoder when stale metadata repeats an abandoned epoch prefix", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "voice-encoder-retired-"));
+    const encoder = join(directory, "encoder");
+    const countFile = join(directory, "spawn-count");
+    await writeFile(
+      encoder,
+      `#!/bin/sh
+echo x >> '${countFile}'
+exit 1
+`,
+      { mode: 0o700 },
+    );
+    const teamhub = new FakeTeamHub();
+    const recorder = new CaptureRecorder({
+      client: teamhub.client(),
+      ffmpegPath: encoder,
+    });
+    try {
+      recorder.followMetadata(directive(prefix));
+      await until(
+        () => teamhub.reports.some((item) => item.state === "failed"),
+        5_000,
+      );
+      // Re-delivering the same epoch metadata must not spawn a second encoder.
+      recorder.followMetadata(directive(prefix));
+      await sleep(300);
+      const spawns = (await readFile(countFile, "utf8"))
+        .trim()
+        .split("\n")
+        .filter(Boolean);
+      expect(spawns).toHaveLength(1);
+    } finally {
+      await recorder.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 10_000);
 });

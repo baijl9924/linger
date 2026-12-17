@@ -196,7 +196,7 @@ class EpochRecording {
         join(this.directory, `${this.base}.m3u8`),
         join(this.directory, `${this.base}_%05d.ts`),
       ],
-      { stdio: ["pipe", "ignore", "pipe"], windowsHide: true },
+      { stdio: ["pipe", "ignore", "ignore"], windowsHide: true },
     ) as unknown as ChildProcessWithoutNullStreams;
     this.ffmpeg.stdin.on("error", () => undefined);
     this.ffmpeg.on("error", () => {
@@ -471,6 +471,7 @@ export class CaptureRecorder {
   private track?: RemoteAudioTrack;
   private directive?: RecordingDirective;
   private transitions: Promise<void> = Promise.resolve();
+  private readonly retiredPrefixes = new Set<string>();
   private closed = false;
   private watchdog?: NodeJS.Timeout;
 
@@ -522,9 +523,15 @@ export class CaptureRecorder {
     if (this.recording && this.recording.stagingPrefix !== wanted) {
       const finished = this.recording;
       this.recording = undefined;
+      this.retiredPrefixes.add(finished.stagingPrefix);
       await finished.seal();
     }
-    if (!this.directive || this.recording) return;
+    if (
+      !this.directive ||
+      this.recording ||
+      this.retiredPrefixes.has(this.directive.stagingPrefix)
+    )
+      return;
     const recording = new EpochRecording(this.directive, this.deps);
     this.recording = recording;
     await recording.start(this.track);
@@ -534,6 +541,7 @@ export class CaptureRecorder {
     const recording = this.recording;
     if (!recording) return;
     this.recording = undefined;
+    this.retiredPrefixes.add(recording.stagingPrefix);
     await recording.abandon(code);
   }
 }
