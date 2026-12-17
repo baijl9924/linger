@@ -16,14 +16,22 @@
   verified with the Local Computer Daemon through Native Messaging.
 - Only the current Native Messaging subscription may forward push events;
   queued events from a disconnected or replaced port have no effect.
-- `src/cdp-policy.ts` enforces a CDP denylist (blocking browser-wide cookie,
-  permission, `Extensions.*`, `Storage.*`, `SystemInfo.*`, and `Tracing.*`
-  methods), a fail-closed `Target.*` allowlist (permitting only
-  `Target.getTargetInfo` without `targetId`, `Target.setAutoAttach` with a
-  boolean `autoAttach` and `flatten: true` when enabling, and
-  `Target.detachFromTarget`), and an `http:`/`https:`/`about:blank` navigation
-  URL allowlist. Review any newly added browser-wide Chrome CDP domains against
-  that denylist.
+- `src/cdp-policy.ts` requires canonical `Domain.command` method names and
+  object `params` payloads (when provided), and enforces a CDP denylist
+  (blocking browser-wide cookie, cache, DBSC, and cookie-control methods,
+  `Network.loadNetworkResource`, `Page.deleteCookie`,
+  `Page.setDownloadBehavior`, `Page.setRPHRegistrationMode`,
+  `Page.setSPCTransactionMode`, `Autofill.*`, `BackgroundService.*`,
+  `BluetoothEmulation.*`, `Cast.*`, `DeviceAccess.*`, `Extensions.*`,
+  `FedCm.*`, `Memory.*`, `NativeProfiling.*`, `PWA.*`, `ServiceWorker.*`,
+  `SmartCardEmulation.*`, `Storage.*`, `SystemInfo.*`, `Tethering.*`,
+  `Tracing.*`, `WebAuthn.*`, and `WindowManager.*`), a fail-closed `Browser.*`
+  allowlist (permitting only `Browser.getVersion`), a fail-closed `Target.*`
+  allowlist (permitting only `Target.getTargetInfo` without `targetId`,
+  `Target.setAutoAttach` with a boolean `autoAttach` and `flatten: true` when
+  enabling, and `Target.detachFromTarget`), and an `http:`/`https:`/`about:blank`
+  navigation URL allowlist. Review any newly added browser-wide Chrome CDP
+  domains against that denylist.
 
 ## Verification
 

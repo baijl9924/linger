@@ -22,20 +22,41 @@ describe("cdp-policy", () => {
       "Storage.clearDataForOrigin",
       "Storage.getUsageAndQuota",
       "Storage.getSharedStorageEntries",
+      "Network.getCookies",
       "Network.getAllCookies",
       "Network.setCookie",
       "Network.setCookies",
+      "Network.deleteCookie",
       "Network.deleteCookies",
       "Network.clearBrowserCookies",
+      "Network.clearBrowserCache",
+      "Network.enableDeviceBoundSessions",
+      "Network.deleteDeviceBoundSession",
+      "Network.setCookieControls",
+      "Network.loadNetworkResource",
+      "Browser.close",
+      "Browser.crash",
       "Browser.grantPermissions",
+      "Browser.resetPermissions",
+      "Browser.setPermission",
       "Browser.getBrowserCommandLine",
+      "Browser.getHistograms",
+      "Browser.getHistogram",
       "Browser.getWindowBounds",
       "Browser.getWindowForTarget",
       "Browser.setDownloadBehavior",
       "Browser.cancelDownload",
       "Browser.setWindowBounds",
+      "Browser.setContentsSize",
       "Browser.setDockTile",
+      "Browser.addPrivacySandboxCoordinatorKeyConfig",
+      "Browser.setGlobalPrivacyControl",
+      "Browser.addMockCamera",
+      "Browser.futureUnknownMethod",
+      "Page.deleteCookie",
       "Page.setDownloadBehavior",
+      "Page.setRPHRegistrationMode",
+      "Page.setSPCTransactionMode",
       "Target.createTarget",
       "Target.closeTarget",
       "Target.attachToTarget",
@@ -53,13 +74,78 @@ describe("cdp-policy", () => {
       "Target.setDiscoverTargets",
       "Target.setRemoteLocations",
       "Target.futureUnknownMethod",
+      "Autofill.trigger",
+      "Autofill.setAddresses",
+      "BackgroundService.startObserving",
+      "BluetoothEmulation.enable",
+      "Cast.startDesktopMirroring",
+      "DeviceAccess.selectPrompt",
       "Extensions.loadUnpacked",
+      "FedCm.selectAccount",
+      "Memory.getBrowserSamplingProfile",
+      "Memory.simulatePressureNotification",
+      "Memory.setPressureNotificationsSuppressed",
+      "NativeProfiling.dumpProfilingDataOfAllProcesses",
+      "PWA.install",
+      "PWA.launchFilesInApp",
+      "ServiceWorker.enable",
+      "ServiceWorker.unregister",
+      "SmartCardEmulation.enable",
       "SystemInfo.getInfo",
+      "Tethering.bind",
       "Tracing.start",
       "Tracing.end",
+      "WebAuthn.addVirtualAuthenticator",
+      "WebAuthn.getCredentials",
+      "WindowManager.getWindowBounds",
     ]) {
       expect(() => assertAllowedCdpMethod(blocked)).toThrow(/not allowed/u);
     }
+
+    for (const malformedParams of [null, [], "url=file:///etc/passwd", 42]) {
+      expect(() =>
+        assertAllowedCdpMethod(
+          "Page.navigate",
+          malformedParams as unknown as Record<string, unknown>,
+        ),
+      ).toThrow(/not allowed/u);
+    }
+
+    for (const malformed of [
+      "",
+      " Browser.getVersion",
+      "Browser.getVersion ",
+      "Network.loadNetworkResource ",
+      "Runtime",
+      "Runtime.",
+      ".evaluate",
+      123 as unknown as string,
+    ]) {
+      expect(() => assertAllowedCdpMethod(malformed)).toThrow(/not allowed/u);
+    }
+
+    expect(() =>
+      assertAllowedCdpMethod("Page.setRPHRegistrationMode", {
+        mode: "autoAccept",
+      }),
+    ).toThrow(/not allowed/u);
+    expect(() =>
+      assertAllowedCdpMethod("Page.setSPCTransactionMode", {
+        mode: "autoAccept",
+      }),
+    ).toThrow(/not allowed/u);
+    expect(() =>
+      assertAllowedCdpMethod("Network.loadNetworkResource", {
+        url: "file:///etc/passwd",
+        options: { disableCache: true, includeCredentials: true },
+      }),
+    ).toThrow(/not allowed/u);
+    expect(() =>
+      assertAllowedCdpMethod("Network.loadNetworkResource", {
+        url: "https://mail.example.com/api/me",
+        options: { disableCache: false, includeCredentials: true },
+      }),
+    ).toThrow(/not allowed/u);
 
     // Target.getTargetInfo without targetId is used by Playwright on the owned
     // tab, whereas an explicit targetId could inspect other browser targets.
@@ -119,6 +205,7 @@ describe("cdp-policy", () => {
     }
 
     for (const allowed of [
+      "Browser.getVersion",
       "Target.detachFromTarget",
       "Page.navigate",
       "Page.captureScreenshot",

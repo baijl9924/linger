@@ -783,8 +783,110 @@ describe("ConnectionBroker", () => {
         {},
       ]),
     ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId },
+        "Network.loadNetworkResource",
+        {
+          url: "file:///etc/passwd",
+          options: { disableCache: true, includeCredentials: true },
+        },
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId, sessionId: "child-session-1" },
+        "Network.loadNetworkResource",
+        {
+          url: "https://mail.example.com/api/me",
+          options: { disableCache: false, includeCredentials: true },
+        },
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId, sessionId: "child-session-1" },
+        "Browser.getHistograms",
+        {},
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId },
+        "Page.setRPHRegistrationMode",
+        { mode: "autoAccept" },
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId },
+        "Network.deleteDeviceBoundSession",
+        {},
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId },
+        "Memory.getBrowserSamplingProfile",
+        {},
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId },
+        "DeviceAccess.selectPrompt",
+        {},
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId },
+        "FedCm.selectAccount",
+        {},
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId },
+        "ServiceWorker.enable",
+        {},
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId },
+        "Autofill.trigger",
+        {},
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId },
+        "BackgroundService.startObserving",
+        {},
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId },
+        "PWA.launchFilesInApp",
+        {},
+      ]),
+    ).rejects.toThrow(/not allowed/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId: alphaTabId },
+        " Browser.getVersion",
+        {},
+      ]),
+    ).rejects.toThrow(/not allowed/u);
     expect(fake.sentCommands).toHaveLength(beforePolicyCommands);
 
+    await channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+      { tabId: alphaTabId },
+      "Browser.getVersion",
+      {},
+    ]);
     await channels[0]!.onCommand!("chrome.debugger.sendCommand", [
       { tabId: alphaTabId },
       "Target.setAutoAttach",
@@ -796,6 +898,11 @@ describe("ConnectionBroker", () => {
       { expression: "1 + 1" },
     ]);
     expect(fake.sentCommands.slice(beforePolicyCommands)).toEqual([
+      {
+        tabId: alphaTabId,
+        method: "Browser.getVersion",
+        params: {},
+      },
       {
         tabId: alphaTabId,
         method: "Target.setAutoAttach",

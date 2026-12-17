@@ -1,38 +1,48 @@
 const BLOCKED_CDP_METHODS: ReadonlySet<string> = new Set([
-  // Browser-wide and cross-origin cookie/cache access or mutation.
+  // Browser-wide and cross-origin cookie/cache access, DBSC session state,
+  // browser-process fetch, or download/handler redirection outside the owned tab.
   "Network.getCookies",
   "Network.getAllCookies",
   "Network.setCookie",
   "Network.setCookies",
+  "Network.deleteCookie",
   "Network.deleteCookies",
   "Network.clearBrowserCookies",
   "Network.clearBrowserCache",
-  // Browser-wide permissions, downloads, and lifecycle control.
-  "Browser.close",
-  "Browser.crash",
-  "Browser.crashGpuProcess",
-  "Browser.executeBrowserCommand",
-  "Browser.getBrowserCommandLine",
-  "Browser.getWindowBounds",
-  "Browser.getWindowForTarget",
-  "Browser.grantPermissions",
-  "Browser.resetPermissions",
-  "Browser.setPermission",
-  "Browser.setDownloadBehavior",
-  "Browser.cancelDownload",
-  "Browser.setWindowBounds",
-  "Browser.setDockTile",
-  "Browser.addPrivacySandboxEnrollmentOverride",
-  // Deprecated Page alias for browser-wide download path redirection.
+  "Network.enableDeviceBoundSessions",
+  "Network.deleteDeviceBoundSession",
+  "Network.setCookieControls",
+  "Network.loadNetworkResource",
+  // Page methods that mutate browser-wide cookies, download, protocol-handler,
+  // or payment-confirmation settings.
+  "Page.deleteCookie",
   "Page.setDownloadBehavior",
+  "Page.setRPHRegistrationMode",
+  "Page.setSPCTransactionMode",
 ]);
 
 const BLOCKED_CDP_DOMAINS: readonly string[] = [
+  "Autofill.",
+  "BackgroundService.",
+  "BluetoothEmulation.",
+  "Cast.",
+  "DeviceAccess.",
   "Extensions.",
+  "FedCm.",
+  "Memory.",
+  "NativeProfiling.",
+  "PWA.",
+  "ServiceWorker.",
+  "SmartCardEmulation.",
   "Storage.",
   "SystemInfo.",
+  "Tethering.",
   "Tracing.",
+  "WebAuthn.",
+  "WindowManager.",
 ];
+
+const CANONICAL_CDP_METHOD_RE = /^[A-Za-z0-9_]+\.[A-Za-z0-9_]+$/u;
 
 const ALLOWED_NAVIGATION_PROTOCOLS: ReadonlySet<string> = new Set([
   "http:",
@@ -74,10 +84,34 @@ export function assertAllowedCdpMethod(
   method: string,
   params?: Record<string, unknown>,
 ): void {
+  if (typeof method !== "string" || !CANONICAL_CDP_METHOD_RE.test(method)) {
+    throw new Error(
+      `${String(method)} is not allowed: CDP method must be a canonical Domain.command string`,
+    );
+  }
+  if (
+    params !== undefined &&
+    (params === null || typeof params !== "object" || Array.isArray(params))
+  ) {
+    throw new Error(
+      `${method} is not allowed: CDP command params must be an object`,
+    );
+  }
   if (
     BLOCKED_CDP_METHODS.has(method) ||
     BLOCKED_CDP_DOMAINS.some((prefix) => method.startsWith(prefix))
   ) {
+    throw new Error(
+      `${method} is not allowed: it changes or reads browser-wide state outside the owned tab`,
+    );
+  }
+  // Browser.* uses a fail-closed allowlist: only Browser.getVersion is
+  // permitted so other existing and future browser-wide commands default to
+  // blocked.
+  if (method.startsWith("Browser.")) {
+    if (method === "Browser.getVersion") {
+      return;
+    }
     throw new Error(
       `${method} is not allowed: it changes or reads browser-wide state outside the owned tab`,
     );
