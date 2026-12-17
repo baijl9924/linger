@@ -567,18 +567,88 @@ const browserToolNames = new Set([
 ]);
 /** Tools that hand work to a task; their result is told when it is done. */
 const taskStartTools = new Set(["start_task", "reply_to_task"]);
-/**
- * Direct write tools require a Human turn: automated update/report replies
- * carry outside data and must never authorize them.
- */
-const humanTurnOnlyTools = new Set([
-  "add_room_members",
-  "append_pocket_note",
-  "create_agent",
-  "create_room",
-  "create_routine",
-  "hand_off_to_room",
+/** Internal worker-to-TeamHub RPC names that model tool calls may never invoke. */
+const internalWorkerOnlyTools = new Set([
+  "ack_room_reports",
+  "complete_page_action",
 ]);
+/**
+ * Tools permitted during automated update/report replies (`reply.speech`).
+ * Everything else (direct writes, messaging, approvals, document/email edits,
+ * browser/session control, and any future write tools) fails closed with
+ * `human_turn_required` because update/report replies carry outside data.
+ */
+const updateReplyAllowedTools = new Set([
+  "cat",
+  "check_reminders",
+  "check_task",
+  "find_free_time",
+  "find_rooms",
+  "list_calendar",
+  "list_comments",
+  "list_routines",
+  "list_tasks",
+  "list_work_items",
+  "ls",
+  "read_document",
+  "read_mail",
+  "read_page",
+  "read_pocket_notes",
+  "read_slack",
+  "recall_memory",
+  "reply_to_task",
+  "search_documents",
+  "search_mail",
+  "search_meetings",
+  "search_messages",
+  "search_slack",
+  "send_card",
+  "slack_inbox",
+  "start_task",
+]);
+
+function isLooseTrue(value: unknown): boolean {
+  if (value === true) return true;
+  // Match Go's strings.EqualFold(strings.TrimSpace(s), "true"): Unicode
+  // White_Space matches unicode.IsSpace (including U+0085 NEL, excluding BOM).
+  return (
+    typeof value === "string" &&
+    /^\p{White_Space}*true\p{White_Space}*$/iu.test(value)
+  );
+}
+
+function hasConfirmedArgument(
+  args: Record<string, unknown> | undefined,
+): boolean {
+  if (!args) return false;
+  for (const [key, value] of Object.entries(args)) {
+    if (/^confirmed$/iu.test(key) && isLooseTrue(value)) return true;
+  }
+  return false;
+}
+
+function hasUpdateDisallowedArgument(
+  args: Record<string, unknown> | undefined,
+): boolean {
+  if (!args) return false;
+  for (const [key, value] of Object.entries(args)) {
+    // /iu matches Go encoding/json's Unicode simple case-folding (including
+    // U+017F long s folding to "s" in "irreversible").
+    if (/^(?:confirmed|irreversible)$/iu.test(key) && isLooseTrue(value)) {
+      return true;
+    }
+    if (/^confirmation_id$/iu.test(key)) {
+      if (typeof value === "string") {
+        if (value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "") !== "") {
+          return true;
+        }
+      } else if (value !== undefined && value !== null) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * Runs one tool round. Page steps ("open X, click Y, then scroll") act on
@@ -1431,10 +1501,9 @@ export class LiveVoiceWorker {
         // Calls precede the reply's audio and belong to the reply under way.
         // An update's calls (reading and publishing a result before telling
         // it) already start the update, so it is not told again meanwhile.
-        const reply =
-          event.update && (this.reply?.speech || this.pendingSpeech)
-            ? this.replyFor(true)
-            : this.replyFor(false);
+        // Never fall back to a human-turn reply when event.update is true.
+        const isUpdate = Boolean(event.update);
+        const reply = this.replyFor(isUpdate);
         if (!reply || reply.interrupted) return;
         reply.toolsPending += 1;
         reply.called = true;
@@ -1443,7 +1512,7 @@ export class LiveVoiceWorker {
         const hasPlannedSpeech = plannedSpeech !== undefined;
         let answered = true;
         this.track(
-          this.runTools(reply, event.calls, plannedSpeech)
+          this.runTools(reply, event.calls, plannedSpeech, isUpdate)
             .then((followed) => (answered = followed))
             .finally(() => {
               reply.toolsPending -= 1;
@@ -1697,10 +1766,10 @@ export class LiveVoiceWorker {
   private replyFor(update: boolean) {
     const current = this.reply;
     if (current && Boolean(current.speech) === update) return current;
+    if (update && !this.pendingSpeech) return undefined;
     if (current) this.finishReply(true);
     if (update) {
-      const speech = this.pendingSpeech;
-      if (!speech) return undefined;
+      const speech = this.pendingSpeech!;
       const interrupted = this.pendingSpeechInterrupted;
       this.clearPendingSpeech();
       // An update can come before the user said anything in this call.
@@ -2513,9 +2582,10 @@ export class LiveVoiceWorker {
     reply: Reply,
     calls: LiveFunctionCall[],
     plannedSpeech?: string,
+    isUpdateEvent = false,
   ) {
     const turn = reply.turn;
-    const isUpdateReply = reply.speech !== undefined;
+    const isUpdateReply = isUpdateEvent || reply.speech !== undefined;
     const run = (call: LiveFunctionCall) =>
       this.runTool(turn, call, isUpdateReply).catch(() =>
         JSON.stringify({ error: "tool_failed" }),
@@ -2542,9 +2612,12 @@ export class LiveVoiceWorker {
     // Work started, or a goodbye, after the model already spoke needs no
     // second line; the work's result is told once it is done.
     const settled = (index: number) => {
-      const status = outputStatus(outputs[index]!);
+      const output = outputs[index]!;
+      const status = outputStatus(output);
       return (
-        calls[index]!.name === "end_voice_mode" ||
+        (calls[index]!.name === "end_voice_mode" &&
+          !isUpdateReply &&
+          !output.includes('"error"')) ||
         (taskStartTools.has(calls[index]!.name) &&
           (status === "started" || status === "passed_on"))
       );
@@ -2574,6 +2647,7 @@ export class LiveVoiceWorker {
         sentenceEnded(settledText) &&
         calls.every((_call, index) => settled(index)));
     if (!this.stopped) {
+      if (!quiet && reply.endRequested) reply.endRequested = false;
       this.session?.sendToolResults(results, { reply: !quiet });
     }
     return !quiet;
@@ -2584,7 +2658,18 @@ export class LiveVoiceWorker {
     call: LiveFunctionCall,
     isUpdateReply = false,
   ) {
-    if (isUpdateReply && humanTurnOnlyTools.has(call.name)) {
+    if (internalWorkerOnlyTools.has(call.name)) {
+      return JSON.stringify({ error: "invalid_tool_call" });
+    }
+    const args = parseArguments(call);
+    const hasMalformedUpdateArgs =
+      args === undefined && call.arguments.trim() !== "";
+    if (
+      isUpdateReply &&
+      (!updateReplyAllowedTools.has(call.name) ||
+        hasMalformedUpdateArgs ||
+        hasUpdateDisallowedArgument(args))
+    ) {
       return JSON.stringify({
         error: "human_turn_required",
         detail:
@@ -2598,7 +2683,6 @@ export class LiveVoiceWorker {
     const turn = this.latestTurn ?? replyTurn;
     if (call.name === "set_speed") return this.setSpeed(call);
     if (browserToolNames.has(call.name)) {
-      const args = parseArguments(call);
       const text =
         call.name === "end_voice_mode"
           ? "end"
@@ -2611,7 +2695,7 @@ export class LiveVoiceWorker {
                   target: args.target,
                   text: args.text,
                   mode: args.mode,
-                  confirmed: this.pageConfirmed(turn, args),
+                  confirmed: this.pageConfirmed(turn, args, isUpdateReply),
                 })
               : undefined;
       if (
@@ -2685,7 +2769,9 @@ export class LiveVoiceWorker {
       turn_id: turn.id,
       call_id: call.callId,
       name: call.name,
-      arguments: call.arguments,
+      // Re-serialize validated update arguments so duplicate JSON keys cannot
+      // diverge between JS JSON.parse and Go encoding/json.
+      arguments: isUpdateReply && args ? JSON.stringify(args) : call.arguments,
     };
     if (call.name === "computer_browser") return this.browserStep(request);
     const result = await this.client.executeLiveToolCall(
@@ -2695,7 +2781,7 @@ export class LiveVoiceWorker {
           call.name === "insert_document_image" ||
           call.name === "create_document"
           ? sendCardTimeoutMs
-          : parseArguments(call)?.confirmed === true
+          : hasConfirmedArgument(args)
             ? confirmedWriteTimeoutMs
             : (this.options.toolTimeoutMs ?? 15_000),
       ),
@@ -2764,8 +2850,12 @@ export class LiveVoiceWorker {
    * for exactly this action in an earlier turn, minutes ago, and only once;
    * the model's own confirmed=true is not enough.
    */
-  private pageConfirmed(turn: Turn, args: Record<string, unknown>) {
-    if (args.confirmed !== true) return false;
+  private pageConfirmed(
+    turn: Turn,
+    args: Record<string, unknown>,
+    isUpdateReply = false,
+  ) {
+    if (isUpdateReply || args.confirmed !== true) return false;
     const key = pageActionKey(args);
     const asked = this.pageAsks.get(key);
     if (

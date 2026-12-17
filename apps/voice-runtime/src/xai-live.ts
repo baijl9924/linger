@@ -966,6 +966,21 @@ export class XaiLiveSession implements LiveSession {
           !this.completedInputs.has(response.inputId)
         )
           this.completeInput(response.inputId, false);
+        if (
+          !canceled &&
+          response?.called &&
+          this.responseWanted &&
+          this.pendingCalls.size === 0
+        ) {
+          // Tool results already requested the follow-up before this round's
+          // response.done arrived; chain directly without prematurely ending
+          // the worker's active reply.
+          const update = this.wantedResponse;
+          this.responseWanted = false;
+          this.wantedResponse = undefined;
+          this.createResponse(update);
+          return;
+        }
         this.push({
           type: "response_finished",
           canceled,

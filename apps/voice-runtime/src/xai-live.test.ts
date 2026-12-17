@@ -616,6 +616,17 @@ describe("XaiLiveSession", () => {
     provider.emit({ type: "response.done", response: { status: "completed" } });
     await waitForSent(provider.sent, 4);
     expect(provider.sent.at(-1)).toEqual(afterToolResult);
+    // Round 1 chained directly into Round 2 without a premature response_finished.
+    const next = collect(session, 2);
+    provider.emit(
+      { type: "response.created", response: { id: "r2" } },
+      { type: "response.output_audio_transcript.delta", delta: "Done." },
+      { type: "response.done", response: { status: "completed" } },
+    );
+    expect(await next).toEqual([
+      { type: "response_started" },
+      { type: "text_delta", text: "Done.", update: false },
+    ]);
     await session.close();
   });
 
@@ -1073,6 +1084,63 @@ describe("XaiLiveSession", () => {
     expect(await second).toEqual([
       { type: "update_accepted", id: "u1" },
       { type: "text_delta", text: "All checked.", update: true },
+    ]);
+    await session.close();
+  });
+
+  it("chains an update tool round directly into the follow-up without premature response_finished", async () => {
+    const provider = await fakeProvider();
+    const session = await open(provider.url);
+    session.tell("A report arrived.", true, "u1");
+    const first = collect(session, 2);
+    provider.emit(
+      {
+        type: "response.created",
+        response: { id: "r1", metadata: told("u1") },
+      },
+      {
+        type: "response.function_call_arguments.done",
+        call_id: "c1",
+        name: "lookup",
+        arguments: "{}",
+      },
+    );
+    expect(await first).toEqual([
+      { type: "update_accepted", id: "u1" },
+      {
+        type: "function_calls",
+        update: true,
+        calls: [{ callId: "c1", name: "lookup", arguments: "{}" }],
+      },
+    ]);
+    // Tool finishes before Round 1's response.done arrives.
+    session.sendToolResults([{ callId: "c1", output: "ok" }]);
+    await waitForSent(provider.sent, 4);
+    provider.emit({
+      type: "response.done",
+      response: { status: "completed", metadata: told("u1") },
+    });
+    await waitForSent(provider.sent, 5);
+    expect(provider.sent.at(-1)).toEqual({
+      type: "response.create",
+      response: { tool_choice: "auto", metadata: told("u1") },
+    });
+    const second = collect(session, 3);
+    provider.emit(
+      {
+        type: "response.created",
+        response: { id: "r2", metadata: told("u1") },
+      },
+      { type: "response.output_audio_transcript.delta", delta: "All checked." },
+      {
+        type: "response.done",
+        response: { status: "completed", metadata: told("u1") },
+      },
+    );
+    expect(await second).toEqual([
+      { type: "update_accepted", id: "u1" },
+      { type: "text_delta", text: "All checked.", update: true },
+      { type: "response_finished", canceled: false, updateId: "u1" },
     ]);
     await session.close();
   });

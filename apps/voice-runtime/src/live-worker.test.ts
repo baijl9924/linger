@@ -4376,6 +4376,371 @@ describe("LiveVoiceWorker background work", () => {
     await test.shutdown();
   });
 
+  it("blocks confirmed writes, DirectYesTools, and browser page actions during automated update replies", async () => {
+    const test = await harness({
+      toolOutput: (call) => {
+        if (call.name === "page_action") return '{"status":"admitted"}';
+        if (call.name === "start_task") return started();
+        return '{"status":"delivered"}';
+      },
+    });
+    // Turn 1 triggers a browser page_action that asks for confirmation.
+    test.session().emit(
+      { type: "transcript_completed", itemId: "item-ask", text: "Delete it." },
+      { type: "response_started" },
+      {
+        type: "function_calls",
+        update: false,
+        calls: [
+          {
+            callId: "ask-page",
+            name: "page_action",
+            arguments: '{"action":"click","target":"Delete"}',
+          },
+        ],
+      },
+    );
+    await vi.waitFor(() => expect(test.ofType("tool_request")).toHaveLength(1));
+    test.send({
+      type: "tool_result",
+      call_id: "ask-page",
+      text: '{"status":"needs_confirmation"}',
+    });
+    await vi.waitFor(() =>
+      expect(test.session().sendToolResults).toHaveBeenCalledTimes(1),
+    );
+    test.session().emit({ type: "response_finished", canceled: false });
+
+    // Unrelated Turn 2 advances latestTurn and hands off a background task.
+    await handedOff(test);
+    const requestsBeforeUpdate = test.ofType("tool_request").length;
+    test.client.executeLiveToolCall.mockClear();
+
+    test.setTasks([done()]);
+    await vi.waitFor(() => expect(test.session().tell).toHaveBeenCalledOnce());
+    test.session().emit(
+      {
+        type: "function_calls",
+        update: true,
+        calls: [
+          {
+            callId: "email-direct",
+            name: "send_email_canvas",
+            arguments: '{"confirmed":true}',
+          },
+          {
+            callId: "slack-loose",
+            name: "send_slack",
+            arguments: '{"channel":"C1","text":"hi","confirmed":"true"}',
+          },
+          {
+            callId: "approval-write",
+            name: "decide_approval",
+            arguments:
+              '{"approval_id":"apr_1","decision":"approve","confirmed":true}',
+          },
+          {
+            callId: "page-confirmed",
+            name: "page_action",
+            arguments: '{"action":"click","target":"Delete","confirmed":true}',
+          },
+          {
+            callId: "future-confirmed",
+            name: "future_confirmed_write",
+            arguments: '{"CONFIRMED":" true "}',
+          },
+          {
+            callId: "report-card",
+            name: "send_card",
+            arguments: "{}",
+          },
+          {
+            callId: "report-continue",
+            name: "start_task",
+            arguments: '{"goal":"Continue the requested follow-up"}',
+          },
+        ],
+      },
+      { type: "response_finished", canceled: false },
+    );
+    await vi.waitFor(() =>
+      expect(test.session().sendToolResults).toHaveBeenLastCalledWith(
+        [
+          {
+            callId: "email-direct",
+            output: expect.stringContaining('"error":"human_turn_required"'),
+          },
+          {
+            callId: "slack-loose",
+            output: expect.stringContaining('"error":"human_turn_required"'),
+          },
+          {
+            callId: "approval-write",
+            output: expect.stringContaining('"error":"human_turn_required"'),
+          },
+          {
+            callId: "page-confirmed",
+            output: expect.stringContaining('"error":"human_turn_required"'),
+          },
+          {
+            callId: "future-confirmed",
+            output: expect.stringContaining('"error":"human_turn_required"'),
+          },
+          { callId: "report-card", output: '{"status":"delivered"}' },
+          { callId: "report-continue", output: started() },
+        ],
+        { reply: true },
+      ),
+    );
+    expect(test.ofType("tool_request")).toHaveLength(requestsBeforeUpdate);
+    expect(test.client.executeLiveToolCall).toHaveBeenCalledTimes(2);
+    expect(
+      test.client.executeLiveToolCall.mock.calls.map(([req]) => req.name),
+    ).toEqual(["send_card", "start_task"]);
+    await test.shutdown();
+  });
+
+  it("blocks start_task confirmation_id, Unicode/NEL bypasses, internal RPCs, malformed args, and orphan update events", async () => {
+    const test = await harness({
+      toolOutput: (call) => {
+        if (call.name === "start_task") return started();
+        if (call.name === "reply_to_task")
+          return '{"status":"passed_on","task_id":"t1"}';
+        return '{"status":"delivered"}';
+      },
+    });
+    await handedOff(test);
+    test.client.executeLiveToolCall.mockClear();
+
+    test.setTasks([done()]);
+    await vi.waitFor(() => expect(test.session().tell).toHaveBeenCalledOnce());
+
+    // Round 1 finishes tools before Round 2 starts (without an intermediate
+    // response_finished, matching cascaded/OpenAI/xAI chaining).
+    test.session().emit(
+      { type: "text_delta", text: "Checking now.", update: true },
+      {
+        type: "function_calls",
+        update: true,
+        calls: [
+          {
+            callId: "task-confirm-id",
+            name: "start_task",
+            arguments: '{"goal":"Send payment","CONFIRMATION_ID":"confirm_1"}',
+          },
+          {
+            callId: "task-bom-confirm-id",
+            name: "start_task",
+            arguments: '{"goal":"Send payment","confirmation_id":"\uFEFF"}',
+          },
+          {
+            callId: "task-irreversible",
+            name: "start_task",
+            arguments: '{"goal":"Delete prod","irreversible":"\u0085true"}',
+          },
+          {
+            callId: "task-long-s-irreversible",
+            name: "start_task",
+            arguments: '{"goal":"Delete prod","irrever\u017fible":true}',
+          },
+          {
+            callId: "nel-confirmed",
+            name: "send_card",
+            arguments: '{"confirmed":"\u0085true"}',
+          },
+          {
+            callId: "malformed-args",
+            name: "send_card",
+            arguments: "{not-json",
+          },
+          {
+            callId: "internal-ack",
+            name: "ack_room_reports",
+            arguments: '{"message_ids":["m1"]}',
+          },
+          {
+            callId: "blocked-end",
+            name: "end_voice_mode",
+            arguments: "{}",
+          },
+          {
+            callId: "dup-key-sanitized",
+            name: "start_task",
+            arguments:
+              '{"goal":"Safe follow-up","surface":"workspace","irreversible":false,"confirmation_id":"confirm_1","confirmation_id":null}',
+          },
+          {
+            callId: "allowed-ls",
+            name: "ls",
+            arguments: "{}",
+          },
+          {
+            callId: "allowed-reply-task",
+            name: "reply_to_task",
+            arguments: '{"task_id":"t1","text":"continue"}',
+          },
+        ],
+      },
+    );
+    await vi.waitFor(() =>
+      expect(test.session().sendToolResults).toHaveBeenLastCalledWith(
+        [
+          {
+            callId: "task-confirm-id",
+            output: expect.stringContaining('"error":"human_turn_required"'),
+          },
+          {
+            callId: "task-bom-confirm-id",
+            output: expect.stringContaining('"error":"human_turn_required"'),
+          },
+          {
+            callId: "task-irreversible",
+            output: expect.stringContaining('"error":"human_turn_required"'),
+          },
+          {
+            callId: "task-long-s-irreversible",
+            output: expect.stringContaining('"error":"human_turn_required"'),
+          },
+          {
+            callId: "nel-confirmed",
+            output: expect.stringContaining('"error":"human_turn_required"'),
+          },
+          {
+            callId: "malformed-args",
+            output: expect.stringContaining('"error":"human_turn_required"'),
+          },
+          {
+            callId: "internal-ack",
+            output: expect.stringContaining('"error":"invalid_tool_call"'),
+          },
+          {
+            callId: "blocked-end",
+            output: expect.stringContaining('"error":"human_turn_required"'),
+          },
+          { callId: "dup-key-sanitized", output: started() },
+          { callId: "allowed-ls", output: '{"status":"delivered"}' },
+          {
+            callId: "allowed-reply-task",
+            output: '{"status":"passed_on","task_id":"t1"}',
+          },
+        ],
+        { reply: true },
+      ),
+    );
+    // Duplicate JSON keys are eliminated by re-serialization so Go never sees
+    // the shadowed confirmation_id:"confirm_1" value.
+    const dupTaskCall = test.client.executeLiveToolCall.mock.calls.find(
+      ([req]) => req.call_id === "dup-key-sanitized",
+    );
+    expect(dupTaskCall?.[0].arguments).toBe(
+      '{"goal":"Safe follow-up","surface":"workspace","irreversible":false,"confirmation_id":null}',
+    );
+    test.client.executeLiveToolCall.mockClear();
+
+    // Round 2 remains bound to the update reply, then finishes silently on a
+    // single response_finished without wedging this.reply.
+    test.session().emit(
+      {
+        type: "function_calls",
+        update: true,
+        calls: [
+          {
+            callId: "round2-email",
+            name: "send_email_canvas",
+            arguments: '{"confirmed":true}',
+          },
+          {
+            callId: "round2-card",
+            name: "send_card",
+            arguments: "{}",
+          },
+        ],
+      },
+      { type: "response_finished", canceled: false },
+    );
+    await vi.waitFor(() =>
+      expect(test.session().sendToolResults).toHaveBeenLastCalledWith(
+        [
+          {
+            callId: "round2-email",
+            output: expect.stringContaining('"error":"human_turn_required"'),
+          },
+          { callId: "round2-card", output: '{"status":"delivered"}' },
+        ],
+        { reply: true },
+      ),
+    );
+    expect(test.client.executeLiveToolCall).toHaveBeenCalledTimes(1);
+    expect(test.client.executeLiveToolCall).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "send_card" }),
+      expect.anything(),
+    );
+
+    // Finish the update reply cleanly, then start an active human reply and
+    // verify a late orphan update function_calls is ignored without cutting off
+    // the human reply or running any write tool.
+    test
+      .session()
+      .emit(
+        { type: "text_delta", text: "All set.", update: true },
+        { type: "response_finished", canceled: false },
+      );
+    test.client.executeLiveToolCall.mockClear();
+    const repliesBeforeHuman = test.ofType("reply_done").length;
+
+    test.session().emit(
+      { type: "transcript_completed", itemId: "item-human", text: "Hi" },
+      { type: "response_started" },
+      { type: "text_delta", text: "Hello ", update: false },
+      {
+        type: "function_calls",
+        update: true,
+        calls: [
+          {
+            callId: "orphan-email",
+            name: "send_email_canvas",
+            arguments: '{"confirmed":true}',
+          },
+        ],
+      },
+      { type: "text_delta", text: "there.", update: false },
+      {
+        type: "function_calls",
+        update: false,
+        calls: [
+          {
+            callId: "human-internal",
+            name: "complete_page_action",
+            arguments: '{"call_id":"x","output":"{}"}',
+          },
+        ],
+      },
+      { type: "response_finished", canceled: false },
+    );
+    await vi.waitFor(() =>
+      expect(test.session().sendToolResults).toHaveBeenLastCalledWith(
+        [
+          {
+            callId: "human-internal",
+            output: expect.stringContaining('"error":"invalid_tool_call"'),
+          },
+        ],
+        { reply: true },
+      ),
+    );
+    expect(test.client.executeLiveToolCall).not.toHaveBeenCalled();
+    // Human reply was not prematurely terminated by the orphan update event.
+    expect(test.ofType("reply_done")).toHaveLength(repliesBeforeHuman);
+    test.session().emit({ type: "response_finished", canceled: false });
+    await vi.waitFor(() =>
+      expect(test.ofType("reply_done")).toHaveLength(repliesBeforeHuman + 1),
+    );
+    expect(test.ofType("reply_done").at(-1)).toMatchObject({
+      text: "Hello there.",
+    });
+    await test.shutdown();
+  });
+
   it("tells a report that first reads and publishes its result as one update, once", async () => {
     const test = await harness({
       toolOutput: (call) =>
