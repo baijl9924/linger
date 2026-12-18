@@ -65,6 +65,8 @@ export type DocumentBodySaveResult =
   | { kind: "saved"; seq: number }
   // Another writer saved first; its committed update moves the resident head.
   | { kind: "stale" }
+  // A newly attached Asset is no longer available (for example, claimed by GC).
+  | { kind: "asset_unavailable" }
   // The Document was trashed or the row refused the values: retrying fails
   // the same way.
   | { kind: "rejected" };
@@ -253,40 +255,76 @@ export function documentBodyStore(
     },
 
     async save(input) {
-      let rows: Array<{ seq: string }>;
-      try {
-        rows =
-          input.historyPoints && continuousPointDue(input.documentId)
-            ? await saveWithContinuousPoint(input)
-            : await updateBody(sql, input);
-      } catch (error) {
-        if (isDataRejection(error)) return { kind: "rejected" };
-        throw error;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        let rows: Array<{ seq: string }>;
+        try {
+          if (input.historyPoints && continuousPointDue(input.documentId)) {
+            rows = await saveWithContinuousPoint(input);
+          } else if (input.assetIds.length > 0) {
+            rows = await sql.begin(async (tx) => {
+              await lockAssetGCShared(tx, input.documentId);
+              return await updateBody(tx, input);
+            });
+          } else {
+            rows = await updateBody(sql, input);
+          }
+        } catch (error) {
+          if (isAssetUnavailableRejection(error)) {
+            return { kind: "asset_unavailable" };
+          }
+          if (isDataRejection(error)) return { kind: "rejected" };
+          throw error;
+        }
+        const saved = rows[0];
+        if (saved !== undefined) {
+          if (input.historyPoints)
+            armIdlePoint(input.documentId, rules.idleAfterMs);
+          return { kind: "saved", seq: Number(saved.seq) };
+        }
+        // Only a refused save reads again: to find this save already applied by
+        // an attempt whose reply was lost, or to tell a newer save from a trash
+        // or an unavailable newly attached Asset.
+        const current = await sql<
+          Array<{ seq: string; state_sha256: string; missing_assets: string }>
+        >`SELECT body.seq::text,encode(sha256(body.state),'hex') AS state_sha256,
+            (SELECT count(*) FROM unnest(${input.assetIds}::text[]) AS ref(id)
+              WHERE NOT (ref.id=ANY(body.asset_ids))
+                AND NOT EXISTS (
+                  SELECT 1 FROM document_assets asset
+                  WHERE asset.document_id=${input.documentId}
+                    AND asset.id=ref.id
+                    AND asset.status='available'
+                ))::text AS missing_assets
+          FROM documents document
+          JOIN document_bodies body ON body.document_id=document.id
+          WHERE document.id=${input.documentId}
+            AND document.status='active' AND document.format='blocknote'`;
+        const head = current[0];
+        if (head === undefined) return { kind: "rejected" };
+        const seq = Number(head.seq);
+        if (
+          seq === input.baseSeq + 1 &&
+          head.state_sha256 === sha256Hex(input.state)
+        )
+          return { kind: "saved", seq };
+        if (seq === input.baseSeq) {
+          if (Number(head.missing_assets ?? 0) > 0) {
+            return { kind: "asset_unavailable" };
+          }
+          // If updateBody returned 0 rows while the Document is active at
+          // baseSeq and all newly attached assets are now available, an asset
+          // recovered between updateBody and this diagnostic read; retry once
+          // in-place instead of returning stale (which would permanently fail
+          // DocumentDurabilityCoordinator when loaded.seq === baseSeq).
+          if (input.assetIds.length > 0) {
+            if (attempt === 0) continue;
+            return { kind: "asset_unavailable" };
+          }
+          return { kind: "rejected" };
+        }
+        return { kind: "stale" };
       }
-      const saved = rows[0];
-      if (saved !== undefined) {
-        if (input.historyPoints)
-          armIdlePoint(input.documentId, rules.idleAfterMs);
-        return { kind: "saved", seq: Number(saved.seq) };
-      }
-      // Only a refused save reads again: to find this save already applied by
-      // an attempt whose reply was lost, or to tell a newer save from a trash.
-      const current = await sql<
-        Array<{ seq: string; state_sha256: string }>
-      >`SELECT body.seq::text,encode(sha256(body.state),'hex') AS state_sha256
-        FROM documents document
-        JOIN document_bodies body ON body.document_id=document.id
-        WHERE document.id=${input.documentId}
-          AND document.status='active' AND document.format='blocknote'`;
-      const head = current[0];
-      if (head === undefined) return { kind: "rejected" };
-      const seq = Number(head.seq);
-      if (
-        seq === input.baseSeq + 1 &&
-        head.state_sha256 === sha256Hex(input.state)
-      )
-        return { kind: "saved", seq };
-      return seq === input.baseSeq ? { kind: "rejected" } : { kind: "stale" };
+      return { kind: "asset_unavailable" };
     },
 
     async findOperation(documentId, operationId) {
@@ -342,13 +380,19 @@ export function documentBodyStore(
   };
 
   // Saves and, in the same transaction, records the continuous-editing point
-  // when the latest History point is old enough.
+  // when the latest History point is old enough. Avoid locking documents here
+  // (and inside record_document_history_point) so both old and new Runtime
+  // continuous saves never invert lock order with TeamHub's documents ->
+  // document_bodies writers during or after rolling upgrades.
   async function saveWithContinuousPoint(
     input: DocumentBodySave,
   ): Promise<Array<{ seq: string }>> {
     let recorded = false;
     let pointAgeMs: number | undefined;
     const rows = await sql.begin(async (sql) => {
+      if (input.assetIds.length > 0) {
+        await lockAssetGCShared(sql, input.documentId);
+      }
       const saved = await updateBody(sql, input);
       if (saved[0] === undefined) return saved;
       const point = await sql<
@@ -372,6 +416,15 @@ export function documentBodyStore(
   }
 }
 
+// Shares the per-Document GC advisory lock with TeamHub's AssetCollector so an
+// uncommitted body save attaching assets cannot be bypassed by concurrent GC.
+function lockAssetGCShared(
+  sql: postgres.Sql | postgres.TransactionSql,
+  documentId: string,
+): Promise<unknown> {
+  return sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${"document_asset_gc:" + documentId},0))`;
+}
+
 function updateBody(
   sql: postgres.Sql | postgres.TransactionSql,
   input: DocumentBodySave,
@@ -385,6 +438,7 @@ function updateBody(
           operation_id: input.operation.id,
           title: input.operation.title,
         });
+  const checkNewAssets = input.assetIds.length > 0;
   return sql<Array<{ seq: string }>>`UPDATE document_bodies SET
       seq=seq+1,state=${Buffer.from(input.state)},
       state_vector=${Buffer.from(input.stateVector)},
@@ -401,7 +455,25 @@ function updateBody(
     WHERE document_id=${input.documentId} AND seq=${input.baseSeq}
       AND EXISTS (SELECT 1 FROM documents WHERE id=${input.documentId}
         AND status='active' AND format='blocknote')
+      AND (NOT ${checkNewAssets}::boolean OR NOT EXISTS (
+        SELECT 1 FROM unnest(${input.assetIds}::text[]) AS ref(id)
+        WHERE NOT (ref.id=ANY(document_bodies.asset_ids))
+          AND NOT EXISTS (
+            SELECT 1 FROM document_assets asset
+            WHERE asset.document_id=${input.documentId}
+              AND asset.id=ref.id
+              AND asset.status='available'
+          )
+      ))
     RETURNING seq::text`;
+}
+
+function isAssetUnavailableRejection(error: unknown): boolean {
+  return (
+    error instanceof postgres.PostgresError &&
+    (error.code === "23514" || error.code === "P0001") &&
+    error.constraint_name === "document_bodies_available_assets"
+  );
 }
 
 // A data exception, integrity violation or program limit: the saved values

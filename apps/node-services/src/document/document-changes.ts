@@ -120,7 +120,26 @@ export class DocumentChangeCoordinator {
           historyPoints: false,
           operation: { id: input.operationId, title: computed.title },
         });
-        if (saved.kind === "stale") continue;
+        if (saved.kind === "stale") {
+          if (input.expectedSeq !== undefined) {
+            const replayed = await this.#bodies.findOperation(
+              input.documentId,
+              input.operationId,
+            );
+            if (replayed !== undefined) {
+              return { status: "applied", ...replayed };
+            }
+            const persisted = await this.#bodies.load(input.documentId);
+            if (persisted === undefined) throw new DocumentNotFoundError();
+            if (persisted.seq !== input.expectedSeq) {
+              return { status: "conflicted", reason: "stale_head" };
+            }
+          }
+          continue;
+        }
+        if (saved.kind === "asset_unavailable") {
+          throw new DocumentAssetUnavailableError();
+        }
         if (saved.kind === "rejected") throw new DocumentNotFoundError();
         const stateHash = sha256Hex(computed.stateBytes);
         await this.#publish(input.documentId, base.seq, computed, {
@@ -224,5 +243,12 @@ export class DocumentNotFoundError extends Error {
   constructor() {
     super("The Document is not an active native Document");
     this.name = "DocumentNotFoundError";
+  }
+}
+
+export class DocumentAssetUnavailableError extends Error {
+  constructor() {
+    super("A referenced Document Asset is no longer available");
+    this.name = "DocumentAssetUnavailableError";
   }
 }

@@ -11,6 +11,7 @@ import (
 	"io"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -402,6 +403,55 @@ func (s *Service) prepareAtomic(ctx context.Context, tx pgx.Tx, authorization ag
 			seenVersions[value] = true
 		}
 	}
+	// Pre-snapshot every referenced existing Document in deterministic ID order
+	// BEFORE creating trees or new attachments (which lock rooms). This keeps
+	// the lock order canonical (agent_registrations -> documents ->
+	// document_bodies -> rooms) and avoids Room/body deadlocks with concurrent
+	// body saves that reconcile comment anchors onto bound Rooms.
+	type existingDocSnapshot struct {
+		name, versionID, revisionID, filename, mediaType string
+	}
+	existingDocIDs := []string{}
+	seenExistingDocs := map[string]bool{}
+	for _, prepared := range input.Atomic.Segments {
+		if prepared.Type == "text" || prepared.Type == "reference" ||
+			prepared.Mode == "tree" || prepared.Type == "fragment" || prepared.UploadID != "" {
+			continue
+		}
+		if !seenExistingDocs[prepared.DocumentID] {
+			existingDocIDs = append(existingDocIDs, prepared.DocumentID)
+			seenExistingDocs[prepared.DocumentID] = true
+		}
+	}
+	slices.Sort(existingDocIDs)
+	existingSnapshots := make(map[string]existingDocSnapshot, len(existingDocIDs))
+	for _, documentID := range existingDocIDs {
+		var snap existingDocSnapshot
+		// Materialize the FOR SHARE lock on documents BEFORE calling
+		// snapshot_document_body so PostgreSQL acquires documents FOR SHARE
+		// before document_bodies FOR SHARE (matching ReplaceMarkdown and
+		// ApplySemanticMutation and avoiding EvalPlanQual re-evaluation).
+		err := tx.QueryRow(ctx, `WITH locked AS MATERIALIZED (
+			SELECT d.id,d.title,coalesce(d.current_version_id,'') AS version_id,
+			       coalesce(v.filename,d.title) AS filename,coalesce(v.media_type,'') AS media_type
+			FROM documents d
+			LEFT JOIN document_versions v ON v.id=d.current_version_id
+			WHERE d.id=$1 AND d.tenant_id=$2 AND d.status='active'
+			FOR SHARE OF d
+		)
+		SELECT locked.title,locked.version_id,coalesce(snapshot_document_body(locked.id),''),locked.filename,locked.media_type
+		FROM locked`, documentID, target.tenantID).Scan(&snap.name, &snap.versionID, &snap.revisionID, &snap.filename, &snap.mediaType)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return messagecreation.Content{}, nil, nil, ErrInvalid
+		}
+		if err != nil {
+			return messagecreation.Content{}, nil, nil, err
+		}
+		if snap.versionID == "" && snap.revisionID == "" {
+			return messagecreation.Content{}, nil, nil, ErrInvalid
+		}
+		existingSnapshots[documentID] = snap
+	}
 	for index, prepared := range input.Atomic.Segments {
 		if prepared.Type == "text" || prepared.Type == "reference" {
 			segments = append(segments, messagecreation.Segment{Type: prepared.Type, Content: prepared.Content, Target: prepared.Target, TargetType: prepared.TargetType})
@@ -507,17 +557,12 @@ func (s *Service) prepareAtomic(ctx context.Context, tx pgx.Tx, authorization ag
 			filename = upload.Filename
 			mediaType = upload.MediaType
 		} else {
-			// Resolve the current content head inside the same target-authorized transaction.
-			err := tx.QueryRow(ctx, `SELECT d.title,coalesce(d.current_version_id,''),coalesce(snapshot_document_body(d.id),''),coalesce(v.filename,d.title),coalesce(v.media_type,'') FROM documents d LEFT JOIN document_versions v ON v.id=d.current_version_id WHERE d.id=$1 AND d.tenant_id=$2 AND d.status='active'`, prepared.DocumentID, target.tenantID).Scan(&resource.Name, &resource.VersionID, &resource.RevisionID, &filename, &mediaType)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return messagecreation.Content{}, nil, nil, ErrInvalid
-			}
-			if err != nil {
-				return messagecreation.Content{}, nil, nil, err
-			}
-			if resource.VersionID == "" && resource.RevisionID == "" {
-				return messagecreation.Content{}, nil, nil, ErrInvalid
-			}
+			snap := existingSnapshots[prepared.DocumentID]
+			resource.Name = snap.name
+			resource.VersionID = snap.versionID
+			resource.RevisionID = snap.revisionID
+			filename = snap.filename
+			mediaType = snap.mediaType
 		}
 		if resource.Name == "" {
 			resource.Name = filename
@@ -552,4 +597,16 @@ func (s *Service) prepareAtomic(ctx context.Context, tx pgx.Tx, authorization ag
 		return messagecreation.Content{}, nil, nil, ErrInvalid
 	}
 	return content, resources, versions, nil
+}
+
+func atomicCreatesAgentAttachment(segments []PreparedSegment) bool {
+	for _, prepared := range segments {
+		if prepared.Type == "text" || prepared.Type == "reference" {
+			continue
+		}
+		if prepared.Mode == "tree" || prepared.Type == "fragment" || prepared.UploadID != "" {
+			return true
+		}
+	}
+	return false
 }

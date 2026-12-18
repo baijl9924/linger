@@ -587,6 +587,10 @@ func (a *App) restoreDocumentHistoryEntry(c *gin.Context) {
 		AccountID: currentPrincipal(c).Session.AccountID, DocumentID: c.Param("documentId"),
 		HistoryEntryID: c.Param("historyEntryId"),
 	})
+	if errors.Is(err, document.ErrRevisionUnavailable) || errors.Is(err, document.ErrAssetUnavailable) {
+		a.writeError(c, http.StatusConflict, "DOCUMENT_REVISION_UNAVAILABLE", "Document Revision content is unavailable")
+		return
+	}
 	if a.writeUnifiedDocumentError(c, "restore Document History entry", err) {
 		return
 	}
@@ -1025,6 +1029,8 @@ func (a *App) writeUnifiedDocumentError(c *gin.Context, action string, err error
 		a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Document content exceeds the recovery limit")
 	case errors.Is(err, artifactstore.ErrTooLarge):
 		a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Document content exceeds the configured limit")
+	case errors.Is(err, document.ErrAssetUnavailable):
+		a.writeError(c, http.StatusConflict, "DOCUMENT_ASSET_UNAVAILABLE", "Document Asset content is not available")
 	case errors.Is(err, document.ErrObjectStoreUnavailable):
 		a.writeError(c, http.StatusServiceUnavailable, "DOCUMENT_OBJECT_STORE_UNAVAILABLE", "Document storage is unavailable")
 	case errors.Is(err, document.ErrRevisionUnavailable):

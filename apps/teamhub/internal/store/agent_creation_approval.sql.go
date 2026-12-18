@@ -28,8 +28,8 @@ WHERE document.id=ANY($2::text[])
   AND document.tenant_id=$3::text
   AND document.format<>'blocknote'
   AND document.status='active' AND room.deletion_started_at IS NULL
-ORDER BY array_position($2::text[],document.id)
-FOR SHARE OF document,binding,room,version
+ORDER BY document.id
+FOR SHARE OF document,binding,version FOR KEY SHARE OF room
 `
 
 type LockAgentRoomCreationFileArtifactHeadsParams struct {
@@ -45,6 +45,10 @@ type LockAgentRoomCreationFileArtifactHeadsRow struct {
 	MediaType         string `json:"media_type"`
 }
 
+// Lock in canonical document.id order and take FOR KEY SHARE on room (matching
+// ResolveCreationApprovalAgentSource; LockActiveRoomForMutation already holds
+// the room-mutation fence against deletion) so rooms FOR NO KEY UPDATE from
+// reconcile_document_body_comment_threads never deadlocks with native artifacts.
 func (q *Queries) LockAgentRoomCreationFileArtifactHeads(ctx context.Context, arg LockAgentRoomCreationFileArtifactHeadsParams) ([]LockAgentRoomCreationFileArtifactHeadsRow, error) {
 	rows, err := q.db.Query(ctx, lockAgentRoomCreationFileArtifactHeads, arg.RoomID, arg.DocumentIds, arg.TenantID)
 	if err != nil {
@@ -71,21 +75,25 @@ func (q *Queries) LockAgentRoomCreationFileArtifactHeads(ctx context.Context, ar
 }
 
 const lockAgentRoomCreationNativeArtifactHeads = `-- name: LockAgentRoomCreationNativeArtifactHeads :many
-SELECT document.id AS document_id,snapshot_document_body(body.document_id)::text AS document_revision_id,document.title
-FROM documents document
-JOIN document_context_bindings binding
-  ON binding.document_id=document.id AND binding.tenant_id=document.tenant_id
- AND binding.binding_kind='room' AND binding.room_id=$1::text
- AND binding.status='active'
-JOIN rooms room
-  ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
-JOIN document_bodies body ON body.document_id=document.id
-WHERE document.id=ANY($2::text[])
-  AND document.tenant_id=$3::text
-  AND document.format='blocknote'
-  AND document.status='active' AND room.deletion_started_at IS NULL
-ORDER BY array_position($2::text[],document.id)
-FOR SHARE OF document,binding,room,body
+WITH locked AS MATERIALIZED (
+  SELECT document.id AS document_id, document.title
+  FROM documents document
+  JOIN document_context_bindings binding
+    ON binding.document_id=document.id AND binding.tenant_id=document.tenant_id
+   AND binding.binding_kind='room' AND binding.room_id=$1::text
+   AND binding.status='active'
+  JOIN document_bodies body ON body.document_id=document.id
+  JOIN rooms room
+    ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
+  WHERE document.id=ANY($2::text[])
+    AND document.tenant_id=$3::text
+    AND document.format='blocknote'
+    AND document.status='active' AND room.deletion_started_at IS NULL
+  ORDER BY document.id
+  FOR SHARE OF document,binding,body FOR KEY SHARE OF room
+)
+SELECT locked.document_id, snapshot_document_body(locked.document_id)::text AS document_revision_id, locked.title
+FROM locked
 `
 
 type LockAgentRoomCreationNativeArtifactHeadsParams struct {
@@ -101,7 +109,11 @@ type LockAgentRoomCreationNativeArtifactHeadsRow struct {
 }
 
 // Each body is copied into a Revision first when none holds its current
-// state, so the approval freezes exact Revisions.
+// state, so the approval freezes exact Revisions. Materialize the FOR SHARE
+// locks in canonical document.id order before calling snapshot_document_body
+// and take FOR KEY SHARE on room (LockActiveRoomForMutation already blocks
+// room deletion) so multi-artifact approvals never invert lock order with
+// reconcile_document_body_comment_threads (document_bodies -> rooms FOR NO KEY UPDATE).
 func (q *Queries) LockAgentRoomCreationNativeArtifactHeads(ctx context.Context, arg LockAgentRoomCreationNativeArtifactHeadsParams) ([]LockAgentRoomCreationNativeArtifactHeadsRow, error) {
 	rows, err := q.db.Query(ctx, lockAgentRoomCreationNativeArtifactHeads, arg.RoomID, arg.DocumentIds, arg.TenantID)
 	if err != nil {

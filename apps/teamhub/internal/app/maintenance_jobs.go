@@ -161,9 +161,10 @@ func (a *App) roomDocumentSweepJobs(workers *river.Workers, retention *document.
 	assets := document.NewAssetCollector(a.documents, document.AssetCollectorOptions{
 		UploadStagingRetention: a.cfg.RoomDocument.AssetUploadStagingRetention,
 		AssetGCGrace:           a.cfg.RoomDocument.AssetGCGrace,
+		RetryCooldown:          document.DefaultAssetGCRetryCooldown,
 	})
 	addSweepWorker[documentAssetCollectArgs](workers, func(ctx context.Context) error {
-		return drainSweep(ctx, assets.RunOne)
+		return assets.RunSweep(ctx)
 	})
 	wikiVersions := document.NewWikiVersionPruner(a.documents)
 	addSweepWorker[documentRetentionArgs](workers, func(ctx context.Context) error {

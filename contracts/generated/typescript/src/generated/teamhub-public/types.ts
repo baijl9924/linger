@@ -16917,6 +16917,16 @@ export interface operations {
           "application/json": components["schemas"]["ErrorResponse"];
         };
       };
+      /** @description A Document Asset referenced by the native portable download is unavailable. */
+      409: {
+        headers: {
+          "Cache-Control"?: "private, no-store";
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
       /** @description The byte range is malformed, unsupported, or outside the resolved Content Head. */
       416: {
         headers: {
@@ -17232,6 +17242,7 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getMailCanvas: {

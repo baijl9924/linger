@@ -4432,6 +4432,15 @@ paths:
             application/json:
               schema:
                 $ref: '../components/common.yaml#/components/schemas/ErrorResponse'
+        '409':
+          description: A Document Asset referenced by the native portable download is unavailable.
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: ['private, no-store'] }
+          content:
+            application/json:
+              schema:
+                $ref: '../components/common.yaml#/components/schemas/ErrorResponse'
         '503':
           description: The native projection materializer or Object Store is unavailable.
           headers:
@@ -4745,6 +4754,8 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '409':
           $ref: '../components/common.yaml#/components/responses/Conflict'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/documents/{documentId}/mail:
     parameters:
       - $ref: '#/components/parameters/DocumentId'

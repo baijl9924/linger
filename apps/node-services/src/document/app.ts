@@ -16,6 +16,7 @@ import { Hono } from "hono";
 
 import type { DocumentComputation } from "./computation-pool.js";
 import {
+  DocumentAssetUnavailableError,
   DocumentNotFoundError,
   type ComputedDocumentChange,
   type DocumentChangeComputation,
@@ -311,6 +312,15 @@ async function applyDocumentChange(
   } catch (error) {
     if (error instanceof DocumentNotFoundError) {
       return internalError(context, 404, "not_found", error.message, false);
+    }
+    if (error instanceof DocumentAssetUnavailableError) {
+      return internalError(
+        context,
+        409,
+        "asset_unavailable",
+        error.message,
+        false,
+      );
     }
     if (isDocumentModelError(error) || error instanceof RuntimeInputError) {
       return modelErrorResponse(context, error);
@@ -774,7 +784,7 @@ function isDocumentModelError(error: unknown): error is Error & {
 
 function internalError(
   context: RuntimeContext,
-  status: 400 | 404 | 405 | 413 | 422 | 500 | 501 | 503,
+  status: 400 | 404 | 405 | 409 | 413 | 422 | 500 | 501 | 503,
   code: InternalErrorCode,
   message: string,
   retryable: boolean,

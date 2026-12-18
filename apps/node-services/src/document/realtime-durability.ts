@@ -632,6 +632,11 @@ export class DocumentDurabilityCoordinator {
           return batch.expectedHead;
         case "stale":
           return undefined;
+        case "asset_unavailable":
+          throw new DurabilityError(
+            "A referenced Document Asset became unavailable before save",
+            "append_rejected",
+          );
         case "rejected":
           throw new DurabilityError(
             "The database permanently rejected the Document body save",

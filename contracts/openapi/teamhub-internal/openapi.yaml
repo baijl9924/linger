@@ -1379,6 +1379,8 @@ paths:
           $ref: "../components/common.yaml#/components/responses/Unauthenticated"
         "404":
           $ref: "../components/common.yaml#/components/responses/NotFound"
+        "409":
+          $ref: "../components/common.yaml#/components/responses/Conflict"
         "413":
           $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
         "503":

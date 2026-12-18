@@ -36,7 +36,12 @@ func (*latestProjectionReadMiss) Error() string { return "latest Document cache 
 
 func (s *Service) GetLatestDownloadContent(ctx context.Context, input LatestDownloadInput) (LatestDownloadContent, error) {
 	for attempt := 0; attempt < 3; attempt++ {
-		content, err := s.getLatestDownloadContent(ctx, input)
+		var content LatestDownloadContent
+		err := retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
+			var txErr error
+			content, txErr = s.getLatestDownloadContent(ctx, input)
+			return txErr
+		})
 		var miss *latestProjectionReadMiss
 		if !errors.As(err, &miss) {
 			return content, err

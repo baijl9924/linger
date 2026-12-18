@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 )
 
@@ -145,14 +147,10 @@ func (s *Service) GetHistoryContent(ctx context.Context, accountID, historyEntry
 	if err != nil {
 		return HistoryContent{}, err
 	}
-	if documentBytesHash(content.StateBytes) != content.StateBytesSHA256 {
-		return HistoryContent{}, ErrRevisionUnavailable
-	}
-	content.AssetManifest, err = decodeHistoryAssetManifest(manifestJSON)
+	content.AssetManifest, _, err = verifyHistoryRevisionContent(
+		ctx, tx, entry.DocumentID, content.StateBytes, content.StateBytesSHA256, manifestJSON,
+	)
 	if err != nil {
-		return HistoryContent{}, ErrRevisionUnavailable
-	}
-	if err := verifyHistoryAssets(ctx, tx, entry.DocumentID, content.AssetManifest); err != nil {
 		return HistoryContent{}, err
 	}
 	content.HistoryEntry = entry
@@ -160,6 +158,35 @@ func (s *Service) GetHistoryContent(ctx context.Context, accountID, historyEntry
 		return HistoryContent{}, err
 	}
 	return content, nil
+}
+
+type verifiedHistoryAsset struct {
+	AssetID   string
+	ObjectID  string
+	SHA256    string
+	SizeBytes int64
+}
+
+func verifyHistoryRevisionContent(
+	ctx context.Context,
+	tx pgx.Tx,
+	documentID string,
+	stateBytes []byte,
+	stateBytesSHA256 string,
+	manifestJSON []byte,
+) ([]HistoryAsset, []verifiedHistoryAsset, error) {
+	if documentBytesHash(stateBytes) != stateBytesSHA256 {
+		return nil, nil, ErrRevisionUnavailable
+	}
+	manifest, err := decodeHistoryAssetManifest(manifestJSON)
+	if err != nil {
+		return nil, nil, ErrRevisionUnavailable
+	}
+	verified, err := verifyHistoryAssets(ctx, tx, documentID, manifest)
+	if err != nil {
+		return nil, nil, err
+	}
+	return manifest, verified, nil
 }
 
 func decodeHistoryAssetManifest(value []byte) ([]HistoryAsset, error) {
@@ -190,15 +217,64 @@ func decodeHistoryAssetManifest(value []byte) ([]HistoryAsset, error) {
 	return manifest, nil
 }
 
-func verifyHistoryAssets(ctx context.Context, tx pgx.Tx, documentID string, manifest []HistoryAsset) error {
-	for _, asset := range manifest {
-		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM document_assets
-			WHERE id=$1 AND document_id=$2 AND sha256=$3 AND size_bytes=$4 AND status='available')`,
-			asset.AssetID, documentID, asset.SHA256, asset.SizeBytes).Scan(&exists); err != nil {
-			return err
+func verifyHistoryAssets(ctx context.Context, tx pgx.Tx, documentID string, manifest []HistoryAsset) ([]verifiedHistoryAsset, error) {
+	if len(manifest) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, len(manifest))
+	expected := make(map[string]HistoryAsset, len(manifest))
+	for i, asset := range manifest {
+		ids[i] = asset.AssetID
+		expected[asset.AssetID] = asset
+	}
+	rows, err := tx.Query(ctx, `SELECT id,content_object_id,sha256,size_bytes
+		FROM document_assets
+		WHERE document_id=$1 AND status='available' AND id=ANY($2::text[])`,
+		documentID, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	verified := make([]verifiedHistoryAsset, 0, len(manifest))
+	for rows.Next() {
+		var row verifiedHistoryAsset
+		if err := rows.Scan(&row.AssetID, &row.ObjectID, &row.SHA256, &row.SizeBytes); err != nil {
+			return nil, err
 		}
-		if !exists {
+		want, ok := expected[row.AssetID]
+		if !ok || row.SHA256 != want.SHA256 || row.SizeBytes != want.SizeBytes {
+			return nil, ErrRevisionUnavailable
+		}
+		verified = append(verified, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(verified) != len(manifest) {
+		return nil, ErrRevisionUnavailable
+	}
+	return verified, nil
+}
+
+func (s *Service) verifyHistoryAssetObjects(ctx context.Context, assets []verifiedHistoryAsset) error {
+	if len(assets) == 0 {
+		return nil
+	}
+	if s.objects == nil {
+		return ErrObjectStoreUnavailable
+	}
+	for _, asset := range assets {
+		head, err := s.objects.Head(ctx, asset.ObjectID)
+		if err != nil {
+			if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				return err
+			}
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, artifactstore.ErrInvalidObjectKey) {
+				return ErrRevisionUnavailable
+			}
+			return errors.Join(ErrObjectStoreUnavailable, err)
+		}
+		if head.Size != asset.SizeBytes || hex.EncodeToString(head.SHA256[:]) != asset.SHA256 {
 			return ErrRevisionUnavailable
 		}
 	}
@@ -249,60 +325,91 @@ func (s *Service) RestoreHistoryEntry(ctx context.Context, input RestoreHistoryE
 	if input.AccountID == "" || input.DocumentID == "" || input.HistoryEntryID == "" {
 		return HistoryRestoreResult{}, ErrInvalidInput
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	readTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return HistoryRestoreResult{}, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	documentValue, err := get(ctx, tx, input.AccountID, input.DocumentID)
+	defer func() { _ = readTx.Rollback(ctx) }()
+	documentValue, err := get(ctx, readTx, input.AccountID, input.DocumentID)
 	if err != nil {
 		return HistoryRestoreResult{}, err
 	}
 	if !documentValue.Capabilities.Write || documentValue.DraftCapability != "write" {
 		return HistoryRestoreResult{}, ErrNotFound
 	}
-	entry, err := getHistoryEntry(ctx, tx, input.DocumentID, input.HistoryEntryID)
+	entry, err := getHistoryEntry(ctx, readTx, input.DocumentID, input.HistoryEntryID)
 	if err != nil {
 		return HistoryRestoreResult{}, err
 	}
 	var current *string
-	if err := tx.QueryRow(ctx, `SELECT current_document_revision_id($1)`, input.DocumentID).Scan(&current); err != nil {
-		return HistoryRestoreResult{}, err
-	}
-	if current != nil && *current == entry.RevisionID {
-		return HistoryRestoreResult{Status: HistoryRestoreAlreadyCurrent, HistoryEntry: entry}, tx.Commit(ctx)
-	}
-	if s.runtime == nil {
-		return HistoryRestoreResult{}, ErrRuntimeUnavailable
-	}
-	actorID, err := resolveActiveHumanActorTx(ctx, tx, input.AccountID, documentValue.TenantID)
-	if err != nil {
-		return HistoryRestoreResult{}, err
-	}
-	var targetStateBytes []byte
-	if err := tx.QueryRow(ctx, `SELECT state_bytes FROM document_revisions
-		WHERE id=$1 AND document_id=$2 AND state_status='available'`,
-		entry.RevisionID, input.DocumentID).Scan(&targetStateBytes); errors.Is(err, pgx.ErrNoRows) {
+	var currentSeq int64
+	if err := readTx.QueryRow(ctx, `SELECT current_document_revision_id(body.document_id),body.seq
+		FROM document_bodies body WHERE body.document_id=$1`, input.DocumentID).Scan(&current, &currentSeq); errors.Is(err, pgx.ErrNoRows) {
 		return HistoryRestoreResult{}, ErrNotFound
 	} else if err != nil {
 		return HistoryRestoreResult{}, err
 	}
-	if _, err := s.runtime.Apply(ctx, ApplyRequest{
+	if current != nil && *current == entry.RevisionID {
+		return HistoryRestoreResult{Status: HistoryRestoreAlreadyCurrent, HistoryEntry: entry}, readTx.Commit(ctx)
+	}
+	if s.runtime == nil {
+		return HistoryRestoreResult{}, ErrRuntimeUnavailable
+	}
+	actorID, err := resolveActiveHumanActorTx(ctx, readTx, input.AccountID, documentValue.TenantID)
+	if err != nil {
+		return HistoryRestoreResult{}, err
+	}
+	var targetStateBytes []byte
+	var targetStateSHA256 string
+	var manifestJSON []byte
+	if err := readTx.QueryRow(ctx, `SELECT state_bytes,state_bytes_sha256,asset_manifest FROM document_revisions
+		WHERE id=$1 AND document_id=$2 AND state_status='available'`,
+		entry.RevisionID, input.DocumentID).Scan(&targetStateBytes, &targetStateSHA256, &manifestJSON); errors.Is(err, pgx.ErrNoRows) {
+		return HistoryRestoreResult{}, ErrRevisionUnavailable
+	} else if err != nil {
+		return HistoryRestoreResult{}, err
+	}
+	_, verifiedAssets, err := verifyHistoryRevisionContent(
+		ctx, readTx, input.DocumentID, targetStateBytes, targetStateSHA256, manifestJSON,
+	)
+	if err != nil {
+		return HistoryRestoreResult{}, err
+	}
+	// Release the read transaction before object-store hashing and the Runtime
+	// RPC so long I/O cannot pin a pool connection or hit idle-in-transaction
+	// timeouts after runtime.Apply has already committed the restored body.
+	if err := readTx.Commit(ctx); err != nil {
+		return HistoryRestoreResult{}, err
+	}
+	if err := s.verifyHistoryAssetObjects(ctx, verifiedAssets); err != nil {
+		return HistoryRestoreResult{}, err
+	}
+	applied, err := s.runtime.Apply(ctx, ApplyRequest{
 		DocumentID: input.DocumentID, ActorID: actorID,
 		OperationID: idgen.New("document_history_restore"),
+		ExpectedSeq: &currentSeq,
 		Restore:     &RestoreChange{TargetStateBytes: targetStateBytes},
-	}); err != nil {
-		return HistoryRestoreResult{}, err
-	}
-	resultEntryID, err := recordHistoryPointTx(ctx, tx, input.DocumentID, "restore")
+	})
 	if err != nil {
 		return HistoryRestoreResult{}, err
 	}
-	resultEntry, err := getHistoryEntry(ctx, tx, input.DocumentID, resultEntryID)
+	if !applied.Applied {
+		return HistoryRestoreResult{}, ErrVersionConflict
+	}
+	writeTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return HistoryRestoreResult{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	defer func() { _ = writeTx.Rollback(ctx) }()
+	resultEntryID, err := recordHistoryPointTx(ctx, writeTx, input.DocumentID, "restore")
+	if err != nil {
+		return HistoryRestoreResult{}, err
+	}
+	resultEntry, err := getHistoryEntry(ctx, writeTx, input.DocumentID, resultEntryID)
+	if err != nil {
+		return HistoryRestoreResult{}, err
+	}
+	if err := writeTx.Commit(ctx); err != nil {
 		return HistoryRestoreResult{}, err
 	}
 	return HistoryRestoreResult{Status: HistoryRestoreRestored, HistoryEntry: resultEntry}, nil

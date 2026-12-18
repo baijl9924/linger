@@ -107,14 +107,23 @@ func (s *Service) ApplySemanticMutation(
 		return SemanticMutationResult{}, ErrRuntimeResultInvalid
 	}
 	if applied.Title != admission.CurrentTitle {
-		if err := setDocumentTitleTx(ctx, tx, admission.TenantID, admission.DocumentID,
-			admission.AgentActorID, applied.Title); err != nil {
+		// Lock documents for update before recordHistoryPointTx locks
+		// document_bodies, and emit the title event after so lock order stays
+		// documents -> document_bodies -> lock_document_event_scopes.
+		if _, err := tx.Exec(ctx, `SELECT id FROM documents WHERE id=$1 AND tenant_id=$2 FOR NO KEY UPDATE`,
+			admission.DocumentID, admission.TenantID); err != nil {
 			return SemanticMutationResult{}, err
 		}
 	}
 	historyID, err := recordHistoryPointTx(ctx, tx, admission.DocumentID, "agent_edit")
 	if err != nil {
 		return SemanticMutationResult{}, err
+	}
+	if applied.Title != admission.CurrentTitle {
+		if err := setDocumentTitleTx(ctx, tx, admission.TenantID, admission.DocumentID,
+			admission.AgentActorID, applied.Title); err != nil {
+			return SemanticMutationResult{}, err
+		}
 	}
 	result := SemanticMutationResult{
 		SemanticMutationID: admission.MutationID, Status: SemanticMutationApplied,

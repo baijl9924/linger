@@ -89,6 +89,86 @@ describe("Document body store", () => {
     });
   });
 
+  it("fences GC and validates newly attached assets when saving asset references", async () => {
+    const { sql, statements } = scriptedSql([[], [{ seq: "5" }]]);
+    await expect(
+      documentBodyStore(sql).save({
+        ...save,
+        assetIds: ["asset_unit_1"],
+      }),
+    ).resolves.toEqual({
+      kind: "saved",
+      seq: 5,
+    });
+    expect(statements).toEqual([
+      "BEGIN",
+      expect.stringContaining("pg_advisory_xact_lock_shared(hashtextextended("),
+      expect.stringContaining("FROM document_assets asset"),
+      "COMMIT",
+    ]);
+    expect(statements[2]).toContain("asset.status='available'");
+  });
+
+  it("reports asset_unavailable when the database trigger or save check rejects an asset", async () => {
+    const triggerErr = Object.assign(
+      Object.create(postgres.PostgresError.prototype) as Error,
+      {
+        code: "23514",
+        constraint_name: "document_bodies_available_assets",
+        message:
+          "Document Asset asset_unit_1 is unavailable for body attachment",
+      },
+    );
+    await expect(
+      documentBodyStore(scriptedSql([[], triggerErr]).sql).save({
+        ...save,
+        assetIds: ["asset_unit_1"],
+      }),
+    ).resolves.toEqual({ kind: "asset_unavailable" });
+
+    const { sql } = scriptedSql([
+      [],
+      [],
+      [
+        {
+          seq: "4",
+          state_sha256: sha256(Uint8Array.from([7])),
+          missing_assets: "1",
+        },
+      ],
+    ]);
+    await expect(
+      documentBodyStore(sql).save({
+        ...save,
+        assetIds: ["asset_unit_1"],
+      }),
+    ).resolves.toEqual({ kind: "asset_unavailable" });
+
+    // If an asset recovers to available between updateBody returning 0 rows
+    // and the follow-up diagnostic read, save() retries once in-place and
+    // succeeds without returning stale (which would fail durability when
+    // loaded.seq === baseSeq) or rejected.
+    const { sql: toctouSql } = scriptedSql([
+      [],
+      [],
+      [
+        {
+          seq: "4",
+          state_sha256: sha256(Uint8Array.from([7])),
+          missing_assets: "0",
+        },
+      ],
+      [],
+      [{ seq: "5" }],
+    ]);
+    await expect(
+      documentBodyStore(toctouSql).save({
+        ...save,
+        assetIds: ["asset_unit_1"],
+      }),
+    ).resolves.toEqual({ kind: "saved", seq: 5 });
+  });
+
   it("rejects values the row refuses and rethrows connection failures", async () => {
     const refused = Object.assign(
       Object.create(postgres.PostgresError.prototype) as Error,

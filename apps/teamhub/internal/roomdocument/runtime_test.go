@@ -147,6 +147,8 @@ func TestHTTPRuntimeApplyReportsUnavailableRuntimeAndTypedResults(t *testing.T) 
 			}},
 		"missing Document": {http.StatusNotFound, `{"code":"not_found","message":"gone","retryable":false}`,
 			func(_ document.ApplyResult, err error) bool { return errors.Is(err, document.ErrNotFound) }},
+		"unavailable Asset": {http.StatusConflict, `{"code":"asset_unavailable","message":"asset gone","retryable":false}`,
+			func(_ document.ApplyResult, err error) bool { return errors.Is(err, document.ErrAssetUnavailable) }},
 		"rejected change": {http.StatusUnprocessableEntity,
 			`{"code":"validation_failed","message":"bad","retryable":false}`,
 			func(_ document.ApplyResult, err error) bool { return errors.Is(err, document.ErrInvalidInput) }},

@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
@@ -172,6 +173,25 @@ func (s *Service) Send(
 	if runClaim := messagecreation.RunClaim(ctx); runClaim != "" {
 		if err := messagecreation.LockRunMessageDedup(ctx, queries, runClaim, normalized.target.id); err != nil {
 			return Result{}, err
+		}
+	}
+	// Lock the Agent's registration row FOR UPDATE before AuthorizeInTx takes
+	// FOR SHARE whenever this send creates attachments, trees, or fragments so
+	// concurrent sends by the same Agent never deadlock upgrading FOR SHARE ->
+	// FOR UPDATE and never invert order against ApplySemanticMutation.
+	if atomicCreatesAgentAttachment(input.Atomic.Segments) && agentcredential.ValidToken(contextToken) {
+		tokenDigest := sha256.Sum256([]byte(contextToken))
+		var lockedActorID string
+		lockErr := tx.QueryRow(ctx, `SELECT registration.actor_id
+			FROM agent_access_credentials credential
+			JOIN agent_registrations registration
+			  ON registration.actor_id = credential.agent_actor_id
+			 AND registration.tenant_id = credential.tenant_id
+			 AND registration.agent_management_id = credential.agent_management_id
+			WHERE credential.token_hash = $1
+			FOR UPDATE OF registration`, tokenDigest[:]).Scan(&lockedActorID)
+		if lockErr != nil && !errors.Is(lockErr, pgx.ErrNoRows) {
+			return Result{}, lockErr
 		}
 	}
 

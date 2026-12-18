@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 )
@@ -30,15 +31,28 @@ func (s *Service) Duplicate(ctx context.Context, input DuplicateDocumentInput) (
 	if input.AccountID == "" || input.DocumentID == "" {
 		return DuplicateDocumentResult{}, ErrInvalidInput
 	}
+	var result DuplicateDocumentResult
+	err := retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
+		var attemptErr error
+		result, attemptErr = s.duplicateOnce(ctx, input)
+		return attemptErr
+	})
+	if err != nil {
+		return DuplicateDocumentResult{}, err
+	}
+	return result, nil
+}
+
+func (s *Service) duplicateOnce(ctx context.Context, input DuplicateDocumentInput) (DuplicateDocumentResult, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return DuplicateDocumentResult{}, err
 	}
-	committed := false
+	deleteCopiedObjects := true
 	createdObjectKeys := []string{}
 	defer func() {
 		_ = tx.Rollback(ctx)
-		if !committed && s.objects != nil {
+		if deleteCopiedObjects && s.objects != nil {
 			for _, key := range createdObjectKeys {
 				_ = artifactstore.DeleteDetached(ctx, s.objects, key)
 			}
@@ -110,11 +124,39 @@ func (s *Service) Duplicate(ctx context.Context, input DuplicateDocumentInput) (
 	if err != nil {
 		return DuplicateDocumentResult{}, err
 	}
+	// Preserve copied objects on ambiguous commit failures (for example a lost
+	// TCP ACK after PostgreSQL committed), while still cleaning up when
+	// PostgreSQL explicitly reports a transaction abort (such as 40001/40P01).
+	deleteCopiedObjects = false
 	if err := tx.Commit(ctx); err != nil {
+		if isDefinitiveCommitAbort(err) {
+			deleteCopiedObjects = true
+		}
 		return DuplicateDocumentResult{}, err
 	}
-	committed = true
 	return DuplicateDocumentResult{Document: value}, nil
+}
+
+func isDefinitiveCommitAbort(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, pgx.ErrTxCommitRollback) || pgconn.SafeToRetry(err) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	// Preserve copied objects when PostgreSQL reports an indeterminate commit
+	// outcome (08007 transaction_resolution_unknown, 40003
+	// statement_completion_unknown, 08* connection exceptions, or 57P*
+	// admin/crash shutdown codes).
+	if pgErr.Code == "08007" || pgErr.Code == "40003" ||
+		strings.HasPrefix(pgErr.Code, "08") || strings.HasPrefix(pgErr.Code, "57P") {
+		return false
+	}
+	return true
 }
 
 type duplicateAssetManifestEntry struct {
@@ -286,8 +328,10 @@ func (s *Service) copyDuplicateAssets(
 			createdObjectKeys = append(createdObjectKeys, targetObjectID)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO document_assets(
-			id,tenant_id,document_id,filename,media_type,sha256,size_bytes,content_object_id,status
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'available')`, targetAssetID, source.TenantID,
+			id,tenant_id,document_id,filename,media_type,sha256,size_bytes,content_object_id,
+			status,stored_at,available_at
+		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'available',clock_timestamp(),clock_timestamp())`,
+			targetAssetID, source.TenantID,
 			resultID, filename, mediaType, sha, sizeBytes, targetObjectID); err != nil {
 			return nil, nil, createdObjectKeys, err
 		}

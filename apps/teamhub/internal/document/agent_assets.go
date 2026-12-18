@@ -150,7 +150,7 @@ func (s *Service) planAgentAsset(ctx context.Context, agentID string, input Plan
 		agentDocumentAccess+`
 		WHERE document.id=$2 AND document.tenant_id=$3 AND document.status='active'
 		  AND document.format='blocknote' AND access.can_write
-		FOR UPDATE OF document`, agentID, input.DocumentID, input.TenantID).Scan(&tenantID, &actorID)
+		FOR NO KEY UPDATE OF document`, agentID, input.DocumentID, input.TenantID).Scan(&tenantID, &actorID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AssetResult{}, ErrNotFound
 	}
@@ -223,7 +223,7 @@ func (s *Service) OpenAgentAssetContent(ctx context.Context, tenantID, agentID, 
 	if record.Status == "quarantined" {
 		return AssetContent{}, ErrAssetQuarantined
 	}
-	if record.Status != "available" && record.Status != "gc_pending" {
+	if record.Status != "available" {
 		return AssetContent{}, ErrAssetUnavailable
 	}
 	reader, err := s.objects.Open(ctx, record.ObjectID)

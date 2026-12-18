@@ -145,16 +145,21 @@ func (s *Service) ReplaceMarkdown(ctx context.Context, input ReplaceMarkdownInpu
 	if !applied.Applied {
 		return Document{}, ErrVersionConflict
 	}
-	if trimmedTitle != "" && trimmedTitle != currentDoc.Title {
-		if err := setDocumentTitleTx(ctx, tx, currentDoc.TenantID, input.DocumentID, actorID, trimmedTitle); err != nil {
-			return Document{}, err
-		}
+	// Record the History point before setDocumentTitleTx emits document_events so
+	// this transaction preserves the canonical lock order:
+	// documents -> document_bodies -> document_events (lock_document_event_scopes).
+	// Taking documents FOR NO KEY UPDATE first prevents lock-upgrade deadlocks
+	// with concurrent readers taking documents FOR SHARE before document_bodies.
+	if _, err := tx.Exec(ctx, `UPDATE documents SET updated_at=GREATEST(updated_at,clock_timestamp()) WHERE id=$1 AND tenant_id=$2`, input.DocumentID, currentDoc.TenantID); err != nil {
+		return Document{}, err
 	}
 	if _, err := recordHistoryPointTx(ctx, tx, input.DocumentID, "manual"); err != nil {
 		return Document{}, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE documents SET updated_at=GREATEST(updated_at,clock_timestamp()) WHERE id=$1 AND tenant_id=$2`, input.DocumentID, currentDoc.TenantID); err != nil {
-		return Document{}, err
+	if trimmedTitle != "" && trimmedTitle != currentDoc.Title {
+		if err := setDocumentTitleTx(ctx, tx, currentDoc.TenantID, input.DocumentID, actorID, trimmedTitle); err != nil {
+			return Document{}, err
+		}
 	}
 	if err := realtime.Invalidate(ctx, store.New(tx), realtime.Invalidation{
 		TenantID: currentDoc.TenantID,

@@ -115,7 +115,12 @@ func (s *Service) DownloadAgentFileConditional(ctx context.Context, tenantID, ag
 // starts a fresh transaction to read current permission and the latest Draft.
 func (s *Service) readLatestAgentDownload(ctx context.Context, read func() (AgentFileDownload, error)) (AgentFileDownload, error) {
 	for attempt := 0; attempt < 3; attempt++ {
-		result, err := read()
+		var result AgentFileDownload
+		err := retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
+			var txErr error
+			result, txErr = read()
+			return txErr
+		})
 		var miss *latestProjectionReadMiss
 		if !errors.As(err, &miss) {
 			return result, err

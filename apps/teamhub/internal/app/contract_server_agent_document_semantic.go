@@ -86,6 +86,8 @@ func (a *App) writeAgentDocumentSemanticError(c *gin.Context, err error) bool {
 		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeIdempotencyConflict, "Document semantic mutation invocation was reused")
 	case errors.Is(err, document.ErrConflict), errors.Is(err, document.ErrVersionConflict):
 		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "Document Draft head changed")
+	case errors.Is(err, document.ErrAssetUnavailable):
+		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeConflict, "Document Asset is unavailable")
 	case errors.Is(err, document.ErrRecoveryBudgetExceeded):
 		a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, teamhubagentapi.AgentApiErrorCodePayloadTooLarge, "Document content exceeds the recovery limit")
 	case errors.Is(err, document.ErrRuntimeUnavailable), errors.Is(err, document.ErrObjectStoreUnavailable),

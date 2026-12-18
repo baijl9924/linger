@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -179,7 +180,7 @@ func (s *Service) planAsset(ctx context.Context, input PlanAssetInput, nativeImp
 		  document.format='blocknote' OR ($3 AND document.native_import_status='pending')
 		)
 		  AND access.can_write
-		FOR UPDATE OF document`, input.AccountID, input.DocumentID, nativeImport).Scan(&tenantID, &actorID)
+		FOR NO KEY UPDATE OF document`, input.AccountID, input.DocumentID, nativeImport).Scan(&tenantID, &actorID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AssetResult{}, ErrNotFound
 	}
@@ -254,11 +255,16 @@ func (s *Service) storeAssetUpload(ctx context.Context, contents io.Reader, reco
 		return AssetResult{}, s.quarantineAsset(ctx, record, attemptID, tokenHash)
 	}
 	if errors.Is(err, artifactstore.ErrContentMismatch) {
-		_ = s.releaseAssetUpload(ctx, record.ID, attemptID, tokenHash)
+		_, _ = s.releaseAssetUpload(ctx, record.ID, attemptID, tokenHash)
 		return AssetResult{}, ErrAssetContentMismatch
 	}
 	if err != nil {
-		_ = s.releaseAssetUpload(ctx, record.ID, attemptID, tokenHash)
+		released, releaseErr := s.releaseAssetUpload(ctx, record.ID, attemptID, tokenHash)
+		if errors.Is(err, os.ErrNotExist) && releaseErr == nil && !released {
+			// GC or a successor reclaimed the expired upload (for example
+			// removing the staging file while PutIfAbsent was streaming).
+			return AssetResult{}, ErrAssetUnavailable
+		}
 		return AssetResult{}, err
 	}
 	available, err := s.finalizeAssetUpload(ctx, record.ID, attemptID, tokenHash, object)
@@ -310,7 +316,7 @@ func (s *Service) OpenAssetContent(ctx context.Context, accountID, assetID strin
 	if record.Status == "quarantined" {
 		return AssetContent{}, ErrAssetQuarantined
 	}
-	if record.Status != "available" && record.Status != "gc_pending" {
+	if record.Status != "available" {
 		return AssetContent{}, ErrAssetUnavailable
 	}
 	reader, err := s.objects.Open(ctx, record.ObjectID)
@@ -425,12 +431,24 @@ func (s *Service) acquireAssetUploadWithQueryOnce(ctx context.Context, principal
 	defer func() { _ = tx.Rollback(ctx) }()
 	queryArgs := []any{principalID, assetID}
 	queryArgs = append(queryArgs, args...)
-	record, err := scanAsset(tx.QueryRow(ctx, `SELECT asset.id,asset.document_id,asset.filename,
+	// Authorize the caller and materialize FOR NO KEY UPDATE on the parent
+	// document BEFORE locking document_assets FOR UPDATE. Filtering inside the
+	// CTE ensures unauthorized or inactive-document callers never lock the
+	// document row, and materializing the CTE enforces canonical
+	// documents -> document_assets lock order regardless of FROM/JOIN range-table
+	// ordering in PostgreSQL's LockRows.
+	record, err := scanAsset(tx.QueryRow(ctx, `WITH locked_doc AS MATERIALIZED (
+		SELECT asset.id AS asset_id
+		FROM document_assets asset `+query+`
+		FOR NO KEY UPDATE OF document
+	)
+	SELECT asset.id,asset.document_id,asset.filename,
 		asset.media_type,asset.sha256,asset.size_bytes,asset.status,asset.created_at,asset.updated_at,
 		asset.tenant_id,coalesce(asset.created_by_actor_id,''),asset.content_object_id,
 		asset.upload_attempt_id,asset.upload_lease_token_hash,asset.upload_lease_expires_at
-	FROM document_assets asset `+query+`
-	FOR UPDATE OF asset FOR NO KEY UPDATE OF document`, queryArgs...))
+	FROM document_assets asset
+	JOIN locked_doc ON locked_doc.asset_id=asset.id
+	FOR UPDATE OF asset`, queryArgs...))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return assetRecord{}, "", nil, false, ErrNotFound
 	}
@@ -522,27 +540,56 @@ func (s *Service) cleanupFailedAssetUpload(
 	tokenHash []byte,
 	objectID string,
 ) error {
-	result, err := s.pool.Exec(ctx, `UPDATE document_assets SET
-		upload_attempt_id=NULL,upload_lease_token_hash=NULL,upload_lease_expires_at=NULL,
-		upload_started_at=NULL,upload_completed_at=NULL,updated_at=clock_timestamp()
-	WHERE id=$1 AND upload_attempt_id=$2 AND upload_lease_token_hash=$3
-	  AND status<>'available'`, assetID, attemptID, tokenHash)
+	// Keep exclusive ownership of the document_assets row for the entire
+	// detached object deletion by holding the row lock inside one transaction.
+	// Use a detached bounded context so client disconnect/timeout cannot abort
+	// the compensating DB transaction and orphan bytes under status='deleted'.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	tx, err := s.pool.Begin(cleanupCtx)
 	if err != nil {
 		return err
 	}
-	if result.RowsAffected() == 0 {
+	defer func() { _ = tx.Rollback(cleanupCtx) }()
+	// Restrict cleanup to planned/stored/deleting/deleted rows so late failed
+	// uploads never destroy quarantined forensic bytes or touch available /
+	// gc_pending rows. For deleting rows, hold FOR UPDATE across DeleteDetached
+	// without updating updated_at so GC's ClaimedAt CAS and deletion guard stay
+	// intact while closing the orphan window before GC marks deleted.
+	var status string
+	if err := tx.QueryRow(cleanupCtx, `SELECT status FROM document_assets
+		WHERE id=$1 AND upload_attempt_id=$2 AND upload_lease_token_hash=$3
+		  AND status IN ('planned','stored','deleting','deleted')
+		FOR UPDATE`, assetID, attemptID, tokenHash).Scan(&status); errors.Is(err, pgx.ErrNoRows) {
 		return nil
+	} else if err != nil {
+		return err
 	}
-	return artifactstore.DeleteDetached(ctx, s.objects, objectID)
+	if deleteErr := artifactstore.DeleteDetached(cleanupCtx, s.objects, objectID); deleteErr != nil {
+		return deleteErr
+	}
+	if status != "deleting" {
+		if _, err := tx.Exec(cleanupCtx, `UPDATE document_assets SET
+			upload_attempt_id=NULL,upload_lease_token_hash=NULL,upload_lease_expires_at=NULL,
+			upload_started_at=NULL,upload_completed_at=NULL,updated_at=clock_timestamp()
+		WHERE id=$1 AND upload_attempt_id=$2 AND upload_lease_token_hash=$3
+		  AND status IN ('planned','stored','deleted')`, assetID, attemptID, tokenHash); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(cleanupCtx)
 }
 
-func (s *Service) releaseAssetUpload(ctx context.Context, assetID, attemptID string, tokenHash []byte) error {
-	_, err := s.pool.Exec(ctx, `UPDATE document_assets SET upload_attempt_id=NULL,
+func (s *Service) releaseAssetUpload(ctx context.Context, assetID, attemptID string, tokenHash []byte) (bool, error) {
+	result, err := s.pool.Exec(ctx, `UPDATE document_assets SET upload_attempt_id=NULL,
 		upload_lease_token_hash=NULL,upload_lease_expires_at=NULL,upload_started_at=NULL,
 		upload_completed_at=NULL,updated_at=clock_timestamp()
 	WHERE id=$1 AND upload_attempt_id=$2 AND upload_lease_token_hash=$3
 	  AND status IN ('planned','stored')`, assetID, attemptID, tokenHash)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return result.RowsAffected() == 1, nil
 }
 
 func (s *Service) quarantineAsset(ctx context.Context, record assetRecord, attemptID string, tokenHash []byte) error {

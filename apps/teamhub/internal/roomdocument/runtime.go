@@ -184,6 +184,8 @@ func runtimeFailure(response *http.Response) error {
 		return errors.Join(document.ErrInvalidInput, failure)
 	case "not_found":
 		return errors.Join(document.ErrNotFound, failure)
+	case "asset_unavailable":
+		return errors.Join(document.ErrAssetUnavailable, failure)
 	}
 	return errors.Join(ErrRuntimeUnavailable, failure)
 }

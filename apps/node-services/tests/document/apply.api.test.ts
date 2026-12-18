@@ -216,6 +216,85 @@ describe("Document Runtime apply contract", () => {
     expect((await post(valid)).status).toBe(404);
     expect(bodies.saves).toHaveLength(0);
   });
+
+  it("returns 409 asset_unavailable when the body store refuses an unavailable asset", async () => {
+    const { bodies, post } = await applyFixture("Body");
+    const originalSave = bodies.save.bind(bodies);
+    bodies.save = async () => ({ kind: "asset_unavailable" });
+    const response = await post(
+      semantic([{ kind: "set_title", title: "After" }]),
+    );
+    bodies.save = originalSave;
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({
+      code: "asset_unavailable",
+      retryable: false,
+    });
+  });
+
+  it("returns conflicted stale_head instead of 503 when a resident document lags behind PostgreSQL on expected_seq", async () => {
+    const state = await materializeRoomDocument({
+      materializationId: "00000000-0000-4000-8000-000000000082",
+      schemaVersion: 1,
+      sourceKind: "plain_text",
+      sourceBytes: Buffer.from("Resident body"),
+    });
+    const bodies = new MemoryDocumentBodies();
+    bodies.put(state, { documentId });
+    const durability = documentDurability(bodies);
+    durability.registerDocument({
+      documentId,
+      stateBytes: state.stateBytes,
+      head: {
+        document_id: documentId,
+        schema_version: 1,
+        persisted_seq: 0,
+        state_vector: Buffer.from(state.stateVector).toString("base64"),
+        state_hash: state.bytesSha256,
+        state_hash_version: 1,
+      },
+      references: { document_asset_ids: [], document_thread_ids: [] },
+    });
+    // Advance PostgreSQL behind the resident Runtime's back so the resident
+    // still reports seq 0 while PostgreSQL is already at seq 1.
+    bodies.rows.get(documentId)!.seq = 1;
+    const app = createDocumentRuntimeApp({
+      computation,
+      teamHubToken,
+      changes: new DocumentChangeCoordinator({
+        durability,
+        ordering: new DocumentOrderingQueue(),
+        bodies,
+        getResidentDocument: () => undefined,
+      }),
+    });
+    const response = await app.request(
+      `/internal/v1/documents/${documentId}/apply`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${teamHubToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          ...request(),
+          expected_seq: 0,
+          change: {
+            kind: "restore",
+            target_state_bytes: Buffer.from(state.stateBytes).toString(
+              "base64",
+            ),
+            target_state_bytes_sha256: state.bytesSha256,
+          },
+        }),
+      },
+    );
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      status: "conflicted",
+      reason: "stale_head",
+    });
+  });
 });
 
 function request() {
