@@ -31,6 +31,17 @@ const (
 	frontmatterExtraMaxBytes  = 64 * 1024
 	frontmatterExtraMaxDepth  = 20
 	frontmatterExtraMaxValues = 4_096
+	// New uploads bound raw YAML frontmatter before parsing so multi-MiB YAML key
+	// floods fail before AST allocation, while leaving headroom for formatting,
+	// comments, name, and description. The Markdown body stays bounded by MaxFileBytes.
+	frontmatterMaxRawBytes = 4 * frontmatterExtraMaxBytes
+	// A flat mapping at frontmatterExtraMaxValues (4,095 extra keys + root + name +
+	// description) uses 2*frontmatterExtraMaxValues + 3 resolved YAML nodes; alias
+	// hops are budgeted separately so valid aliased manifests fit the JSON contract.
+	frontmatterYAMLMaxNodes   = 2*frontmatterExtraMaxValues + 64
+	frontmatterYAMLMaxAliases = 2 * frontmatterExtraMaxValues
+	frontmatterYAMLMaxDepth   = frontmatterExtraMaxDepth + 8
+	frontmatterYAMLMaxBytes   = 4 * frontmatterExtraMaxBytes
 )
 
 var ErrPackageLimitExceeded = errors.New("Skill Package exceeds a configured limit")
@@ -423,20 +434,39 @@ func parsePackageFrontmatter(content []byte, validateThinkingEffort bool) (Packa
 }
 
 func decodePackageFrontmatter(data []byte, validateThinkingEffort bool) (PackageFrontmatter, error) {
+	// Historical sealed-package audits pass validateThinkingEffort=false and skip the
+	// raw-byte cap so comment-heavy sealed manifests remain auditable while still
+	// enforcing expanded AST and pre-marshal JSON bounds.
+	if validateThinkingEffort && len(data) > frontmatterMaxRawBytes {
+		return PackageFrontmatter{}, errors.New("frontmatter is too large")
+	}
+	if hasYAMLTagDirective(data) {
+		return PackageFrontmatter{}, errors.New("frontmatter must not declare YAML tag directives")
+	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
-	var raw map[string]any
-	if err := decoder.Decode(&raw); err != nil {
+	var doc yaml.Node
+	if err := decoder.Decode(&doc); err != nil {
 		return PackageFrontmatter{}, err
 	}
-	if raw == nil {
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
 		return PackageFrontmatter{}, errors.New("frontmatter must be a mapping")
 	}
-	var trailing any
+	var trailing yaml.Node
 	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 		if err == nil {
 			return PackageFrontmatter{}, errors.New("frontmatter must contain one document")
 		}
 		return PackageFrontmatter{}, err
+	}
+	if err := validateFrontmatterNode(doc.Content[0]); err != nil {
+		return PackageFrontmatter{}, err
+	}
+	var raw map[string]any
+	if err := doc.Decode(&raw); err != nil {
+		return PackageFrontmatter{}, err
+	}
+	if raw == nil {
+		return PackageFrontmatter{}, errors.New("frontmatter must be a mapping")
 	}
 
 	matter := PackageFrontmatter{}
@@ -482,8 +512,8 @@ func decodePackageFrontmatter(data []byte, validateThinkingEffort bool) (Package
 			extra[key] = value
 		}
 	}
-	valueCount := 0
-	if err := validateFrontmatterJSON(extra, 0, &valueCount); err != nil {
+	valueCount, minJSONBytes := 0, 0
+	if err := validateFrontmatterJSON(extra, 0, &valueCount, &minJSONBytes); err != nil {
 		return PackageFrontmatter{}, err
 	}
 	matter.FrontmatterExtra, err = json.Marshal(extra)
@@ -494,6 +524,189 @@ func decodePackageFrontmatter(data []byte, validateThinkingEffort bool) (Package
 		return PackageFrontmatter{}, errors.New("frontmatter extra fields are too large")
 	}
 	return matter, nil
+}
+
+type frontmatterYAMLBudget struct {
+	nodes       int
+	aliasHops   int
+	scalarBytes int
+}
+
+type rawYAMLKey struct {
+	kind  yaml.Kind
+	value string
+}
+
+// hasYAMLTagDirective rejects %TAG directives before yaml.v3 scans the stream,
+// because yaml.v3 copies tag prefixes into every tagged node during scanning.
+// Matches column-0 %TAG after an optional UTF-8 BOM or any YAML line break
+// (LF, CR, NEL, LS, PS), covering both initial and implicit subsequent headers.
+func hasYAMLTagDirective(data []byte) bool {
+	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
+	atLineStart := true
+	for len(data) > 0 {
+		if atLineStart && (bytes.HasPrefix(data, []byte("%TAG ")) || bytes.HasPrefix(data, []byte("%TAG\t"))) {
+			return true
+		}
+		atLineStart = false
+		switch {
+		case data[0] == '\n' || data[0] == '\r':
+			data = data[1:]
+			atLineStart = true
+		case len(data) >= 2 && data[0] == 0xc2 && data[1] == 0x85: // U+0085 NEL
+			data = data[2:]
+			atLineStart = true
+		case len(data) >= 3 && data[0] == 0xe2 && data[1] == 0x80 && (data[2] == 0xa8 || data[2] == 0xa9): // U+2028 LS, U+2029 PS
+			data = data[3:]
+			atLineStart = true
+		default:
+			data = data[1:]
+		}
+	}
+	return false
+}
+
+func validateFrontmatterNode(root *yaml.Node) error {
+	budget := &frontmatterYAMLBudget{}
+	active := make(map[*yaml.Node]bool)
+	return walkFrontmatterYAMLNode(root, 0, budget, active)
+}
+
+func derefFrontmatterAlias(node *yaml.Node, budget *frontmatterYAMLBudget, active map[*yaml.Node]bool) (*yaml.Node, []*yaml.Node, error) {
+	var visited []*yaml.Node
+	for node != nil && node.Kind == yaml.AliasNode {
+		budget.aliasHops++
+		if budget.aliasHops > frontmatterYAMLMaxAliases {
+			return nil, visited, errors.New("frontmatter extra fields are too complex")
+		}
+		if node.Alias == nil {
+			return nil, visited, errors.New("frontmatter contains an unresolved YAML alias")
+		}
+		if active[node] {
+			return nil, visited, errors.New("frontmatter contains a cyclic YAML alias")
+		}
+		active[node] = true
+		visited = append(visited, node)
+		node = node.Alias
+	}
+	return node, visited, nil
+}
+
+func releaseActiveNodes(active map[*yaml.Node]bool, visited []*yaml.Node) {
+	for _, n := range visited {
+		delete(active, n)
+	}
+}
+
+func walkFrontmatterYAMLNode(node *yaml.Node, depth int, budget *frontmatterYAMLBudget, active map[*yaml.Node]bool) error {
+	if node == nil {
+		return nil
+	}
+	resolved, visited, err := derefFrontmatterAlias(node, budget, active)
+	defer releaseActiveNodes(active, visited)
+	if err != nil {
+		return err
+	}
+	node = resolved
+	if active[node] {
+		return errors.New("frontmatter contains a cyclic YAML alias")
+	}
+	budget.nodes++
+	if depth > frontmatterYAMLMaxDepth || budget.nodes > frontmatterYAMLMaxNodes {
+		return errors.New("frontmatter extra fields are too complex")
+	}
+	switch node.Kind {
+	case yaml.ScalarNode:
+		if len(node.Value) > frontmatterYAMLMaxBytes-budget.scalarBytes {
+			return errors.New("frontmatter extra fields are too large")
+		}
+		budget.scalarBytes += len(node.Value)
+		return nil
+	case yaml.SequenceNode:
+		active[node] = true
+		defer delete(active, node)
+		for _, child := range node.Content {
+			if err := walkFrontmatterYAMLNode(child, depth+1, budget, active); err != nil {
+				return err
+			}
+		}
+		return nil
+	case yaml.MappingNode:
+		active[node] = true
+		defer delete(active, node)
+		seenRaw := make(map[rawYAMLKey]struct{}, len(node.Content)/2)
+		seenDecoded := make(map[string]struct{}, len(node.Content)/2)
+		for i := 0; i < len(node.Content); i += 2 {
+			if depth+1 > frontmatterYAMLMaxDepth {
+				return errors.New("frontmatter extra fields are too complex")
+			}
+			key := node.Content[i]
+			rawKey := rawYAMLKey{kind: key.Kind, value: key.Value}
+			if _, dup := seenRaw[rawKey]; dup {
+				return errors.New("frontmatter contains a duplicate YAML key")
+			}
+			seenRaw[rawKey] = struct{}{}
+
+			isMerge := key.Kind == yaml.ScalarNode && key.Tag == "!!merge" && key.Value == "<<"
+			decodedKey, err := decodeFrontmatterScalarKey(key, isMerge, budget, active)
+			if err != nil {
+				return err
+			}
+			if !isMerge {
+				if _, dup := seenDecoded[decodedKey]; dup {
+					return errors.New("frontmatter contains a duplicate YAML key")
+				}
+				seenDecoded[decodedKey] = struct{}{}
+			}
+			if i+1 >= len(node.Content) {
+				continue
+			}
+			if err := walkFrontmatterYAMLNode(node.Content[i+1], depth+1, budget, active); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func decodeFrontmatterScalarKey(key *yaml.Node, isMerge bool, budget *frontmatterYAMLBudget, active map[*yaml.Node]bool) (string, error) {
+	if key == nil {
+		return "", errors.New("frontmatter mapping key must be a scalar")
+	}
+	resolved, visited, err := derefFrontmatterAlias(key, budget, active)
+	defer releaseActiveNodes(active, visited)
+	if err != nil {
+		return "", err
+	}
+	if active[resolved] {
+		return "", errors.New("frontmatter contains a cyclic YAML alias")
+	}
+	budget.nodes++
+	if budget.nodes > frontmatterYAMLMaxNodes {
+		return "", errors.New("frontmatter extra fields are too complex")
+	}
+	if resolved.Kind != yaml.ScalarNode {
+		return "", errors.New("frontmatter mapping key must be a scalar")
+	}
+	if len(resolved.Value) > frontmatterYAMLMaxBytes-budget.scalarBytes {
+		return "", errors.New("frontmatter extra fields are too large")
+	}
+	budget.scalarBytes += len(resolved.Value)
+	if isMerge {
+		return resolved.Value, nil
+	}
+	switch resolved.ShortTag() {
+	case "!!str", "!!int", "!!float", "!!bool", "!!null", "!!timestamp":
+	default:
+		return "", errors.New("frontmatter mapping key uses an unsupported YAML tag")
+	}
+	var decoded string
+	if err := resolved.Decode(&decoded); err != nil {
+		return "", errors.New("frontmatter mapping key must be a string")
+	}
+	return decoded, nil
 }
 
 func requiredFrontmatterString(value map[string]any, field string) (string, error) {
@@ -516,25 +729,59 @@ func optionalFrontmatterString(value map[string]any, field string) (string, erro
 	return text, nil
 }
 
-func validateFrontmatterJSON(value any, depth int, valueCount *int) error {
+func validateFrontmatterJSON(value any, depth int, valueCount, minJSONBytes *int) error {
 	*valueCount++
 	if depth > frontmatterExtraMaxDepth || *valueCount > frontmatterExtraMaxValues {
 		return errors.New("frontmatter extra fields are too complex")
 	}
-	switch typed := value.(type) {
-	case nil, bool, string, int, int8, int16, int32, int64,
-		uint, uint8, uint16, uint32, uint64, float32, float64:
+	addBytes := func(n int) error {
+		if n > frontmatterExtraMaxBytes-*minJSONBytes {
+			return errors.New("frontmatter extra fields are too large")
+		}
+		*minJSONBytes += n
 		return nil
+	}
+	switch typed := value.(type) {
+	case nil:
+		return addBytes(len("null"))
+	case bool:
+		if typed {
+			return addBytes(len("true"))
+		}
+		return addBytes(len("false"))
+	case string:
+		// JSON string encoding is at least len(s)+2 bytes (quotes plus any escaping).
+		return addBytes(len(typed) + 2)
+	case int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, float32, float64:
+		return addBytes(1)
 	case []any:
+		overhead := 2
+		if len(typed) > 1 {
+			overhead += len(typed) - 1
+		}
+		if err := addBytes(overhead); err != nil {
+			return err
+		}
 		for _, item := range typed {
-			if err := validateFrontmatterJSON(item, depth+1, valueCount); err != nil {
+			if err := validateFrontmatterJSON(item, depth+1, valueCount, minJSONBytes); err != nil {
 				return err
 			}
 		}
 		return nil
 	case map[string]any:
-		for _, item := range typed {
-			if err := validateFrontmatterJSON(item, depth+1, valueCount); err != nil {
+		overhead := 2
+		if len(typed) > 1 {
+			overhead += len(typed) - 1
+		}
+		if err := addBytes(overhead); err != nil {
+			return err
+		}
+		for key, item := range typed {
+			if err := addBytes(len(key) + 3); err != nil {
+				return err
+			}
+			if err := validateFrontmatterJSON(item, depth+1, valueCount, minJSONBytes); err != nil {
 				return err
 			}
 		}
