@@ -139,6 +139,26 @@ async function adoptLegacyDarwinBirth(
   await atomicPrivate(paths(root, name).record, JSON.stringify(converted));
   return converted;
 }
+const DARWIN_PS_STATE_PATTERN = /^[HIRSTUZ?][+<>AELNSVWXls]*$/;
+
+function parsePosixUid(value: string): number | undefined {
+  if (!/^-?\d+$/.test(value)) return undefined;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) return undefined;
+  if (parsed >= 0 && parsed <= 0xffffffff) return parsed;
+  // Darwin ps formats uid_t as signed decimal (for example nobody as -2),
+  // whereas Node's process.getuid() returns the unsigned 32-bit value.
+  if (parsed >= -0x80000000 && parsed < 0) return parsed >>> 0;
+  return undefined;
+}
+
+function parsePosixId(value: string): number | undefined {
+  if (!/^\d+$/.test(value)) return undefined;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 0x7fffffff
+    ? parsed
+    : undefined;
+}
 async function stillLive(pid: number): Promise<boolean> {
   try {
     if (process.platform === "win32") {
@@ -169,6 +189,26 @@ async function stillLive(pid: number): Promise<boolean> {
           () => undefined,
         );
         if (owner === undefined || owner !== process.getuid?.()) return false;
+      } else if (process.platform === "darwin") {
+        const uid = process.getuid?.();
+        if (uid !== undefined) {
+          const owner = await runProcess(
+            "/bin/ps",
+            ["-p", String(pid), "-o", "uid="],
+            { timeoutMs: 5_000 },
+          );
+          if (owner.code === 0) {
+            const parsedUid = parsePosixUid(owner.stdout.trim());
+            if (parsedUid !== undefined && parsedUid !== uid) return false;
+          } else {
+            try {
+              process.kill(pid, 0);
+            } catch (recheck) {
+              if ((recheck as NodeJS.ErrnoException).code === "ESRCH")
+                return false;
+            }
+          }
+        }
       }
       return true;
     }
@@ -182,20 +222,47 @@ async function groupLive(group: number): Promise<boolean> {
     return (await linuxProcessStates(true)).some(
       (process) => process.group === group && process.state !== "Z",
     );
-  const result = await runProcess("/bin/ps", ["-axo", "pid=,pgid=,stat="], {
-    timeoutMs: 5_000,
-  });
-  if (result.code !== 0)
+  const uid = process.getuid?.();
+  const result = await runProcess(
+    "/bin/ps",
+    ["-axo", "pid=,uid=,pgid=,stat="],
+    { timeoutMs: 5_000 },
+  );
+  const trimmed = result.stdout.trim();
+  if (result.code !== 0 || !trimmed)
     throw new Error(
       "Native process group could not be inspected; identity record retained.",
     );
-  return result.stdout
-    .trim()
-    .split("\n")
-    .some((line) => {
-      const [, pgid, state] = line.trim().split(/\s+/);
-      return Number(pgid) === group && !state?.startsWith("Z");
-    });
+  let live = false;
+  for (const line of trimmed.split("\n")) {
+    const parts = line.trim().split(/\s+/);
+    const [pidText, ownerText, pgidText, state] = parts;
+    const parsedPid = pidText !== undefined ? parsePosixId(pidText) : undefined;
+    const ownerUid =
+      ownerText !== undefined ? parsePosixUid(ownerText) : undefined;
+    const parsedPgid =
+      pgidText !== undefined ? parsePosixId(pgidText) : undefined;
+    if (
+      parts.length !== 4 ||
+      parsedPid === undefined ||
+      ownerUid === undefined ||
+      parsedPgid === undefined ||
+      !state ||
+      !DARWIN_PS_STATE_PATTERN.test(state)
+    ) {
+      throw new Error(
+        "Native process group could not be inspected; identity record retained.",
+      );
+    }
+    if (
+      parsedPgid === group &&
+      !state.startsWith("Z") &&
+      (uid === undefined || ownerUid === uid)
+    ) {
+      live = true;
+    }
+  }
+  return live;
 }
 /** The recorded supervisor and what it started, or nothing when it is gone. */
 function recordedTree(
