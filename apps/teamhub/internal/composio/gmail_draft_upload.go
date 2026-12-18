@@ -16,7 +16,7 @@ import (
 const gmailDraftChunkBytes = 1 << 20
 
 func (c *Client) uploadGmailDraft(ctx context.Context, accountID, endpoint, method, raw string) (json.RawMessage, error) {
-	message, err := base64.RawURLEncoding.DecodeString(raw)
+	message, err := decodeBase64URL(raw)
 	if err != nil {
 		return nil, errors.New("Gmail draft contains invalid encoded MIME")
 	}
